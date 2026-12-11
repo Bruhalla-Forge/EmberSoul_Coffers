@@ -115,7 +115,7 @@ Overrides apply after the player's own look, in the order sources first called. 
 | `fontSize` | `13` (the body size; other text scales from it) |
 | `fontShadow` | `true` |
 
-If a font file fails to load, that text falls back to the game's font.
+If a font file fails to load, that text falls back to the game's font. Players can also pick the game's font for headings or text in Settings; that choice is saved with their look, and an override from your addon still wins over it.
 
 Example: restyle EmberSoul Coffers from your UI addon.
 

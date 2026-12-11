@@ -16,13 +16,9 @@ local category   -- returned by Settings.RegisterCanvasLayoutCategory
 local built = false
 local c = {}     -- controls, filled by build()
 
--- Font choice. "brand" = Cinzel / Inter, "game" = the game's font.
--- Applied as a theme override from our own source, so it sits on top of the
--- look and on top of any UI addon that overrode fonts before it.
--- NOTE: kept for this session only until a saved key is approved for it
--- (reported to the parent; the contract's saved shape has no font field).
-local fontChoice = { head = "brand", body = "brand" }
-local FONT_SOURCE = ADDON .. " Settings"
+-- Font choice: saved in the look as fontHead / fontBody, "brand" (Cinzel /
+-- Inter) or "game" (the game's font). Theme reads it when it builds the
+-- tokens; a UI addon's API override still wins over it.
 
 local TOOLTIP_LINES = {
     { key = "usual", label = "Usual price", tip = "The middle of the daily lowest prices over the last 14 days." },
@@ -48,17 +44,6 @@ end
 
 local function saveLook(fields)
     if not Data.SaveLook(fields, lookScope()) then Data.SaveLook(fields, "all") end
-end
-
-local function applyFonts()
-    local o = {}
-    if fontChoice.head == "game" then o.fontHead = Theme.GameFont() end
-    if fontChoice.body == "game" then o.fontBody = Theme.GameFont() end
-    if next(o) then
-        Theme.SetOverride(FONT_SOURCE, o)
-    else
-        Theme.ClearOverride(FONT_SOURCE)
-    end
 end
 
 -- Opens the game's colour picker for look stop "a" or "b" (custom scheme).
@@ -244,8 +229,7 @@ local function buildRight(col)
         { value = "brand", label = "Cinzel" },
         { value = "game", label = "Game font" },
     }, function(value)
-        fontChoice.head = value
-        applyFonts()
+        saveLook({ fontHead = value })
     end)
     c.fontHead:SetPoint("LEFT", headRow, "LEFT", 84, 0)
 
@@ -254,8 +238,7 @@ local function buildRight(col)
         { value = "brand", label = "Inter" },
         { value = "game", label = "Game font" },
     }, function(value)
-        fontChoice.body = value
-        applyFonts()
+        saveLook({ fontBody = value })
     end)
     c.fontBody:SetPoint("LEFT", bodyRow, "LEFT", 84, 0)
 
@@ -353,8 +336,8 @@ local function sync()
     c.swatchA.esPaint(c.swatchA)
     c.swatchB.esPaint(c.swatchB)
 
-    c.fontHead:SetValue(fontChoice.head)
-    c.fontBody:SetValue(fontChoice.body)
+    c.fontHead:SetValue(look.fontHead == "game" and "game" or "brand")
+    c.fontBody:SetValue(look.fontBody == "game" and "game" or "brand")
     c.fontSize:SetValue(tonumber(look.fontSize) or 13)
     c.scale:SetValue(math.floor((tonumber(look.scale) or 1) * 100 + 0.5))
     c.motion:SetValue(look.motion or "full")
@@ -427,6 +410,7 @@ ns.Probe.Register("options", function(add)
         tostring(category ~= nil), tostring(category and category:GetID()))
     add("in combat now: %s (in combat, Open shows our window instead)", tostring(InCombatLockdown()))
     add("colour picker: %s", tostring(ColorPickerFrame ~= nil and ColorPickerFrame.SetupColorPickerAndShow ~= nil))
-    add("fonts this session: headings %s, text %s (game font = %s)",
-        fontChoice.head, fontChoice.body, tostring(Theme.GameFont()))
+    local look = Data.Look()
+    add("fonts saved in look %s: headings %s, text %s (game font = %s)",
+        tostring(Data.LookName()), tostring(look.fontHead), tostring(look.fontBody), tostring(Theme.GameFont()))
 end)

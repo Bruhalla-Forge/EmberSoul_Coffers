@@ -48,6 +48,8 @@ local LOOK_DEFAULTS = {
     opacity = 95,               -- window background opacity, 0-100
     corner = "soft",            -- "sharp" | "soft" | "round"
     motion = "full",            -- "off" | "subtle" | "full"
+    fontHead = "brand",         -- headings: "brand" (Cinzel) | "game" (the game's font)
+    fontBody = "brand",         -- text: "brand" (Inter) | "game"
     fontSize = 13,
     scale = 1,
 }

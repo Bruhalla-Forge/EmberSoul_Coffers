@@ -139,6 +139,12 @@ local function currentLook()
     return merged
 end
 
+-- The game's own font, used for the "Game font" choice and as the fallback
+-- when one of our font files fails to load.
+local function gameFont()
+    return STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
+end
+
 local function build()
     local look = currentLook()
     local t = {}
@@ -190,8 +196,10 @@ local function build()
     t.scale = tonumber(look.scale) or 1
 
     -- Fonts: tokens so another addon (Nick's EmberSoul UI) can swap them.
-    t.fontHead = Theme.FONT_HEAD
-    t.fontBody = Theme.FONT_BODY
+    -- The look picks "brand" (Cinzel / Inter) or "game"; an API override
+    -- from a UI addon is applied after this and still wins.
+    t.fontHead = (look.fontHead == "game") and gameFont() or Theme.FONT_HEAD
+    t.fontBody = (look.fontBody == "game") and gameFont() or Theme.FONT_BODY
     t.fontHeadFlags = ""
     t.fontBodyFlags = ""
     t.fontSize = tonumber(look.fontSize) or 13
@@ -420,10 +428,7 @@ end
 
 Theme.fontStatus = {} -- file -> true (loaded) / false (failed, game font used)
 
-local function gameFont()
-    return STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
-end
-Theme.GameFont = gameFont
+Theme.GameFont = gameFont -- defined above build()
 
 -- Sets a font string's (or edit box's) font for a role: "body", "number",
 -- "small", "label", "head", "title", "big". size: absolute size, or nil for
