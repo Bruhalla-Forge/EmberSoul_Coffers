@@ -658,6 +658,8 @@ end
 --        source: your addon's name. tokens: { tokenName = value, ... }.
 --        Colours: "#RRGGBB", { r, g, b [, a] } or { r = , g = , b = [, a = ] } (0-1).
 --        Fonts: fontHead / fontBody = a font file path; fontSize = number.
+--        Corners (numbers, UI units): radiusWindow, radiusCard, radiusControl,
+--        radiusSmall, radiusPill (99 = fully round pills, 0 = square).
 --        Later calls from the same source replace its earlier table. Sources
 --        apply in the order they first called, after the player's look.
 --   EmberSoulCoffersAPI.Theme.ClearOverride(source)

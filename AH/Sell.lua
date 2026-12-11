@@ -886,17 +886,18 @@ local function buildDrawer(pageFrame)
     scrim:SetFrameLevel(base)
     scrim:SetAllPoints(host)
     scrim:RegisterForClicks("AnyUp")
-    scrim.esTex = scrim:CreateTexture(nil, "BACKGROUND")
-    scrim.esTex:SetAllPoints()
-    Theme.Register(scrim.esTex, function(tex) Theme.Fill(tex, "bg0", 0.55) end)
+    -- "fit": the dimming follows the window's rounded corners.
+    scrim.esShade = UI.RoundRect(scrim, { role = "fit" })
+    Theme.Register(scrim.esShade, function(shade) shade:Paint("bg0", 0.55) end)
     UI.Script(scrim, "OnClick", function() closeEditor() end, "sell scrim")
     scrim:Hide()
     V.scrim = scrim
 
     local dr = CreateFrame("Frame", nil, host)
     dr:SetFrameLevel(base + 5)
-    UI.Backdrop(dr)
-    Theme.Register(dr, function(self) UI.PaintBackdrop(self, "bg", nil, "border", nil) end)
+    -- "fit": square on the left, rounded where it meets the window's
+    -- right-hand corners (the mockup's drawer sits inside the window).
+    UI.Backdrop(dr, "fit")
     dr:SetPoint("TOPRIGHT", host, "TOPRIGHT", 0, 0)
     dr:SetPoint("BOTTOMRIGHT", host, "BOTTOMRIGHT", 0, 0)
     dr:SetWidth(DRAWER_W)
@@ -905,10 +906,20 @@ local function buildDrawer(pageFrame)
     V.drawer = dr
 
     local edge = dr:CreateTexture(nil, "ARTWORK")
-    edge:SetPoint("TOPLEFT")
-    edge:SetPoint("TOPRIGHT")
     edge:SetHeight(2)
-    Theme.Register(edge, function(tex) Theme.Gradient(tex, "RIGHT", "accentA", "accentB") end)
+    -- The top edge stops short of the rounded top-right corner.
+    function dr:esPlaceEdge()
+        local r = UI.GetRadius(self)
+        edge:ClearAllPoints()
+        edge:SetPoint("TOPLEFT", self, "TOPLEFT", 0, 0)
+        edge:SetPoint("TOPRIGHT", self, "TOPRIGHT", -r, 0)
+    end
+    Theme.Register(dr, function(self)
+        UI.PaintBackdrop(self, "bg", nil, "border", nil)
+        Theme.Gradient(edge, "RIGHT", "accentA", "accentB")
+        self:esPlaceEdge()
+    end)
+    UI.Script(dr, "OnSizeChanged", function(self) self:esPlaceEdge() end, "sell drawer size")
 
     -- Header
     V.edTitle = UI.Text(dr, "head", "text")
@@ -934,7 +945,7 @@ local function buildDrawer(pageFrame)
         card:RegisterForClicks("AnyUp")
         card:SetSize(cw, 44)
         card:SetPoint("TOPLEFT", dr, "TOPLEFT", 20 + col * (cw + 6), -80 - rowN * 48)
-        UI.Backdrop(card)
+        UI.Backdrop(card, "control")
         card.esT = t
         card.esName = UI.Text(card, "small", "text", { text = t.name })
         card.esName:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -6)
@@ -1147,7 +1158,13 @@ function Sell.OpenEditor(gi)
     V.edApplies:SetText(appliesText(gi))
     fillEditor()
     V.scrim:Show()
+    -- "fit" shapes check the window's corners again (built while hidden,
+    -- and the window may have changed size or look since).
+    V.scrim.esShade:Relayout()
+    -- FadeIn shows the drawer first, so its rect is valid for the relayout.
     UI.FadeIn(V.drawer)
+    V.drawer.esBd:Relayout()
+    V.drawer:esPlaceEdge()
 end
 
 ---------------------------------------------------------------------------
@@ -1180,6 +1197,13 @@ local function showRegions(row, kind)
     row.esEmpty:SetShown(empty)
 end
 
+-- The group name gets at most ~a third of the row; the rule line the rest.
+local function sizeHeadName(row)
+    local rw = row:GetWidth() or 0
+    local cap = rw > 0 and max(90, floor(rw * 0.35)) or 200
+    row.esHeadName:SetWidth(min(row.esHeadName:GetUnboundedStringWidth() + 2, min(cap, 200)))
+end
+
 local function createRow(row)
     -- Item cells
     row.esIcon = UI.ItemIcon(row, 24)
@@ -1194,9 +1218,10 @@ local function createRow(row)
                                  price = row.esPrice, status = row.esStatus }, COL_OPTS)
     -- Group header cells. The rule line and the empty-group line wrap onto
     -- a second line in a narrow window instead of cutting mid-word.
-    row.esHeadBg = row:CreateTexture(nil, "BACKGROUND", nil, 0)
-    row.esHeadBg:SetAllPoints()
-    Theme.Register(row.esHeadBg, function(tex) Theme.Fill(tex, "sunk") end)
+    -- A rounded band inset like the row highlights, so it stays inside the
+    -- card's rounded corners (drawn below the hover and selection).
+    row.esHeadBg = UI.RoundRect(row, { role = "small", inset = { 4, 4, 1, 1 }, sublevel = 0 })
+    Theme.Register(row.esHeadBg, function(shade) shade:Paint("sunk") end)
     row.esHeadName = UI.Text(row, "body", "text")
     row.esHeadName:SetPoint("LEFT", row, "LEFT", 12, 0)
     row.esHeadBtn = UI.Button(row, "Edit rule", function(b)
@@ -1213,6 +1238,11 @@ local function createRow(row)
     row.esEmpty:SetMaxLines(2)
     row.esEmpty:SetPoint("LEFT", row, "LEFT", 12, 0)
     row.esEmpty:SetPoint("RIGHT", row, "RIGHT", -12, 0)
+    -- The name's cap follows the row's width (window resize, scroll bar).
+    row:HookScript("OnSizeChanged", ns.Guard(function(self)
+        local item = self.esItem
+        if item and item.kind == "head" then sizeHeadName(self) end
+    end, "sell head size"))
     -- Anything still cut off shows in full on hover (item rows keep the
     -- item tooltip; these font strings are hidden on item rows).
     if UI.TruncTooltip then
@@ -1234,10 +1264,7 @@ local function updateRow(row, item)
         row.esPill:SetPill(st[1], st[2])
     elseif item.kind == "head" then
         row.esHeadName:SetText(item.name)
-        -- The group name gets at most ~a third of the row; the rule line the rest.
-        local rw = row:GetWidth() or 0
-        local cap = rw > 0 and max(90, floor(rw * 0.35)) or 200
-        row.esHeadName:SetWidth(min(row.esHeadName:GetUnboundedStringWidth() + 2, min(cap, 200)))
+        sizeHeadName(row)
         row.esHeadRule:SetText(Rules.Short(item.rule))
         row.esHeadBtn:SetLabel(item.gi and "Edit rule" or "New rule")
     else
@@ -1254,7 +1281,8 @@ local function build(parent, page)
     left:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
     left:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -(DETAIL_W + 14), 0)
 
-    local bar = UI.Panel(left, { bg = "sunk", border = false })
+    -- "fit": its top corners follow the card's rounded corners.
+    local bar = UI.Panel(left, { bg = "sunk", border = false, role = "fit" })
     bar:SetPoint("TOPLEFT", left, "TOPLEFT", 1, -1)
     bar:SetPoint("TOPRIGHT", left, "TOPRIGHT", -1, -1)
     bar:SetHeight(44)
@@ -1320,7 +1348,20 @@ local function build(parent, page)
         end,
     })
     V.list:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, 0)
-    V.list:SetPoint("BOTTOMRIGHT", left, "BOTTOMRIGHT", -1, 1)
+    -- The list's clipped bottom edge stays above the card's rounded
+    -- corners, so a cut-off row's band (inset 4) never pokes past them:
+    -- 4 for Round, 2 for Soft, 1 for Sharp.
+    local list = V.list
+    local function placeListBottom()
+        local r = UI.GetRadius(left)
+        local pad = 1
+        if r > 4 then
+            pad = math.ceil(r - math.sqrt(r * r - (r - 4) * (r - 4)))
+        end
+        list:SetPoint("BOTTOMRIGHT", left, "BOTTOMRIGHT", -1, pad)
+    end
+    placeListBottom()
+    ns.Listen("ThemeChanged", placeListBottom, "sell list pad")
 
     -- Right: the detail pane
     local right = UI.Panel(parent, { bg = "panel", border = "line" })

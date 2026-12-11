@@ -20,15 +20,24 @@ local G = ns.Guard
 
 local function T() return Theme.tokens end
 
--- frame:SetScript through the fail-safe.
+-- Set below with the shapes: re-lays out a frame's rounded shapes on resize.
+local shapesSized
+
+-- frame:SetScript through the fail-safe. An OnSizeChanged script on a frame
+-- that draws rounded shapes keeps them following its size (SetScript would
+-- otherwise drop the hook UI.Backdrop / UI.RoundRect put there).
 local function script(frame, name, fn, where)
-    frame:SetScript(name, G(fn, where or name))
+    local guarded = G(fn, where or name)
+    if name == "OnSizeChanged" and frame.esShapesHooked then
+        frame:SetScript(name, function(...)
+            shapesSized(...)
+            return guarded(...)
+        end)
+    else
+        frame:SetScript(name, guarded)
+    end
 end
 UI.Script = script
-
----------------------------------------------------------------------------
--- Backdrop: a fill and four 1-pixel edges, painted from tokens.
----------------------------------------------------------------------------
 
 local function onePixel(tex, horizontal)
     if PixelUtil then
@@ -40,49 +49,482 @@ local function onePixel(tex, horizontal)
     end
 end
 
--- Adds frame.esBg and frame.esEdges (TOP/BOTTOM/LEFT/RIGHT). Idempotent.
-function UI.Backdrop(frame)
-    if frame.esBg then return frame end
-    local bg = frame:CreateTexture(nil, "BACKGROUND", nil, -8)
-    bg:SetAllPoints()
-    frame.esBg = bg
-    local e = {}
-    e.TOP = frame:CreateTexture(nil, "BORDER", nil, 7)
-    e.TOP:SetPoint("TOPLEFT")
-    e.TOP:SetPoint("TOPRIGHT")
-    onePixel(e.TOP, true)
-    e.BOTTOM = frame:CreateTexture(nil, "BORDER", nil, 7)
-    e.BOTTOM:SetPoint("BOTTOMLEFT")
-    e.BOTTOM:SetPoint("BOTTOMRIGHT")
-    onePixel(e.BOTTOM, true)
-    e.LEFT = frame:CreateTexture(nil, "BORDER", nil, 7)
-    e.LEFT:SetPoint("TOPLEFT")
-    e.LEFT:SetPoint("BOTTOMLEFT")
-    onePixel(e.LEFT, false)
-    e.RIGHT = frame:CreateTexture(nil, "BORDER", nil, 7)
-    e.RIGHT:SetPoint("TOPRIGHT")
-    e.RIGHT:SetPoint("BOTTOMRIGHT")
-    onePixel(e.RIGHT, false)
-    frame.esEdges = e
+---------------------------------------------------------------------------
+-- Rounded shapes and the backdrop
+--
+-- A shape is a rounded rectangle drawn on one frame from pieces of our own
+-- art (Media\Shapes): four corner quadrants (corner-fill-R) plus a top
+-- strip, a middle and a bottom strip for the fill, and four corner rings
+-- (corner-ring-R) plus four 1-pixel lines for the border. Fill pieces meet
+-- edge to edge and never overlap, so a see-through fill has no seams.
+-- Every piece is white and tinted (SetVertexColor / SetGradient), so theme
+-- colours repaint live. The art is the top-left corner; the other corners
+-- flip it with SetTexCoord.
+--
+-- The radius comes from a role:
+--   "window", "card", "control", "small"  theme tokens radiusWindow/Card/Control/Small
+--   "pill"   fully round: half the height (or width), capped by radiusPill
+--   "fit"    square, except corners that sit inside the parent's rounded
+--            backdrop corner: those follow its curve (headers, side columns)
+--   "none"   square;  a number: that radius
+-- A radius never exceeds half the shape's width or height (the whole side
+-- when only one corner on that side rounds), and only whole radii from
+-- Theme.RADIUS_MIN to Theme.RADIUS_MAX are drawn (smaller = square).
+-- Square corners draw no piece: the band's strip runs to the edge.
+-- corners: which corners round ("TOP", "BOTTOM", "LEFT", "RIGHT", one
+-- corner name like "BOTTOMLEFT", or a set { BOTTOMLEFT = true }); default all.
+---------------------------------------------------------------------------
+
+local CORNER_KEYS = { "TOPLEFT", "TOPRIGHT", "BOTTOMLEFT", "BOTTOMRIGHT" }
+local OPPOSITE = { TOPLEFT = "BOTTOMRIGHT", TOPRIGHT = "BOTTOMLEFT", BOTTOMLEFT = "TOPRIGHT", BOTTOMRIGHT = "TOPLEFT" }
+-- Texcoords (left, right, top, bottom) turning the top-left art into each corner.
+local CORNER_COORDS = {
+    TOPLEFT = { 0, 1, 0, 1 }, TOPRIGHT = { 1, 0, 0, 1 },
+    BOTTOMLEFT = { 0, 1, 1, 0 }, BOTTOMRIGHT = { 1, 0, 1, 0 },
+}
+local ALL_CORNERS = { TOPLEFT = true, TOPRIGHT = true, BOTTOMLEFT = true, BOTTOMRIGHT = true }
+local NO_CORNERS = {}
+local CORNER_SETS = {
+    ALL = ALL_CORNERS,
+    TOP = { TOPLEFT = true, TOPRIGHT = true },
+    BOTTOM = { BOTTOMLEFT = true, BOTTOMRIGHT = true },
+    LEFT = { TOPLEFT = true, BOTTOMLEFT = true },
+    RIGHT = { TOPRIGHT = true, BOTTOMRIGHT = true },
+    TOPLEFT = { TOPLEFT = true }, TOPRIGHT = { TOPRIGHT = true },
+    BOTTOMLEFT = { BOTTOMLEFT = true }, BOTTOMRIGHT = { BOTTOMRIGHT = true },
+}
+local ROLE_TOKEN = {
+    window = "radiusWindow", card = "radiusCard", control = "radiusControl",
+    small = "radiusSmall", pill = "radiusPill",
+}
+
+local function cornerSet(c)
+    if type(c) == "table" then return c end
+    return CORNER_SETS[c] or ALL_CORNERS
+end
+
+local function sameSet(a, b)
+    for _, k in ipairs(CORNER_KEYS) do
+        if (a[k] and true or false) ~= (b[k] and true or false) then return false end
+    end
+    return true
+end
+
+-- The theme's radius for a role (before clamping to a frame's size).
+function UI.Radius(role)
+    if type(role) == "number" then return role end
+    local key = ROLE_TOKEN[role]
+    return key and (tonumber(T()[key]) or 0) or 0
+end
+
+-- The radius actually drawn for a wanted radius on a w x h shape whose
+-- rounded corners are `round`. Two rounded corners along one side must fit
+-- side by side (half that side); a lone one may use the whole side, so a
+-- status bar rounded only at the bottom can follow a window corner larger
+-- than half its height.
+local function usable(r, w, h, round)
+    local tl, tr, bl, br = round.TOPLEFT, round.TOPRIGHT, round.BOTTOMLEFT, round.BOTTOMRIGHT
+    if not (tl or tr or bl or br) then return 0 end
+    local maxW = ((tl and tr) or (bl and br)) and w / 2 or w
+    local maxH = ((tl or tr) and (bl or br)) and h / 2 or h
+    r = math.floor(math.min(r, maxW, maxH))
+    if r < Theme.RADIUS_MIN then return 0 end
+    return math.min(r, Theme.RADIUS_MAX)
+end
+
+local function shapeSize(s)
+    return (s.frame:GetWidth() or 0) - s.il - s.ir, (s.frame:GetHeight() or 0) - s.it - s.ib
+end
+
+local shapeTarget
+
+-- "fit": the corners of this shape that lie inside one of the parent
+-- backdrop's rounded corners, and the radius that keeps them on its curve.
+local function fitTarget(s)
+    local frame = s.frame
+    local parent = frame:GetParent()
+    local ps = parent and parent.esBd
+    if not ps then return 0, NO_CORNERS end
+    local pr, pround = shapeTarget(ps)
+    if pr <= 0 then return 0, NO_CORNERS end
+    local l, r, t, b = frame:GetLeft(), frame:GetRight(), frame:GetTop(), frame:GetBottom()
+    local pl, prt, pt, pb = parent:GetLeft(), parent:GetRight(), parent:GetTop(), parent:GetBottom()
+    if not (l and r and t and b and pl and prt and pt and pb) then return 0, NO_CORNERS end
+    l, r, t, b = l + s.il, r - s.ir, t - s.it, b + s.ib
+    pl, prt, pt, pb = pl + ps.il, prt - ps.ir, pt - ps.it, pb + ps.ib
+    local round, best = nil, 0
+    local function try(key, dx, dy)
+        if pround[key] and dx > -0.5 and dy > -0.5 and dx < pr and dy < pr then
+            local cr = pr - math.floor(math.max(dx, dy) + 0.5)
+            if cr > best then best = cr end
+            round = round or {}
+            round[key] = true
+        end
+    end
+    try("TOPLEFT", l - pl, pt - t)
+    try("TOPRIGHT", prt - r, pt - t)
+    try("BOTTOMLEFT", l - pl, b - pb)
+    try("BOTTOMRIGHT", prt - r, b - pb)
+    return best, round or NO_CORNERS
+end
+
+-- The radius and rounded-corner set a shape should have right now.
+shapeTarget = function(s)
+    local w, h = shapeSize(s)
+    if s.role == "fit" then
+        local r, round = fitTarget(s)
+        return usable(r, w, h, round), round
+    end
+    return usable(UI.Radius(s.role), w, h, s.corners), s.corners
+end
+
+-- The pieces' extents for radius r: each rounded corner is r x r; a band
+-- (top or bottom) is r tall when either of its corners is rounded, else
+-- absent. Square corners have no piece: their band's strip runs to the edge.
+-- Returns widths of the TL, TR, BL, BR corners and the top / bottom bands.
+local function bands(r, round)
+    if r <= 0 then return 0, 0, 0, 0, 0, 0 end
+    local wTL = round.TOPLEFT and r or 0
+    local wTR = round.TOPRIGHT and r or 0
+    local wBL = round.BOTTOMLEFT and r or 0
+    local wBR = round.BOTTOMRIGHT and r or 0
+    local rt = (wTL > 0 or wTR > 0) and r or 0
+    local rb = (wBL > 0 or wBR > 0) and r or 0
+    return wTL, wTR, wBL, wBR, rt, rb
+end
+
+local function anchor2(tex, frame, p1, x1, y1, p2, x2, y2)
+    tex:ClearAllPoints()
+    tex:SetPoint(p1, frame, p1, x1, y1)
+    tex:SetPoint(p2, frame, p2, x2, y2)
+end
+
+local applyPaint
+
+-- Anchors every piece for the current radius. Returns true when anything
+-- changed (and then re-applies the last paint).
+local function layoutShape(s, force)
+    local r, round = shapeTarget(s)
+    if not force and r == s.r and sameSet(round, s.round) then return false end
+    s.r, s.round = r, round
+    local f = s.frame
+    local il, ir, it, ib = s.il, s.ir, s.it, s.ib
+    local fill, show = s.fill, s.canShow
+
+    local wTL, wTR, wBL, wBR, rt, rb = bands(r, round)
+    local width = { TOPLEFT = wTL, TOPRIGHT = wTR, BOTTOMLEFT = wBL, BOTTOMRIGHT = wBR }
+
+    -- Rounded corners: an r x r quadrant from the shape's corner inwards.
+    -- Square corners draw no piece (their band's strip runs to the edge).
+    for _, key in ipairs(CORNER_KEYS) do
+        local left = (key == "TOPLEFT" or key == "BOTTOMLEFT")
+        local top = (key == "TOPLEFT" or key == "TOPRIGHT")
+        local sx, sy = left and 1 or -1, top and -1 or 1
+        local inX, inY = left and il or ir, top and it or ib
+        local x0, y0 = sx * inX, sy * inY
+        local x1, y1 = sx * (inX + r), sy * (inY + r)
+        local rounded = width[key] > 0
+        local tex = fill[key]
+        local ring = s.ring and s.ring[key]
+        if rounded then
+            local coords = CORNER_COORDS[key]
+            tex:ClearAllPoints()
+            tex:SetPoint(key, f, key, x0, y0)
+            tex:SetPoint(OPPOSITE[key], f, key, x1, y1)
+            tex:SetTexture(Theme.SHAPES .. "corner-fill-" .. r .. ".tga")
+            tex:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
+            if ring then
+                ring:ClearAllPoints()
+                ring:SetPoint(key, f, key, x0, y0)
+                ring:SetPoint(OPPOSITE[key], f, key, x1, y1)
+                ring:SetTexture(Theme.SHAPES .. "corner-ring-" .. r .. ".tga")
+                ring:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
+            end
+        end
+        show[tex] = rounded
+        if ring then show[ring] = rounded end
+    end
+
+    -- Fill strips: the top band between its corners, the bottom band the
+    -- same, the middle full width between the bands. They meet edge to edge.
+    fill.top:ClearAllPoints()
+    fill.top:SetPoint("TOPLEFT", f, "TOPLEFT", il + wTL, -it)
+    fill.top:SetPoint("BOTTOMRIGHT", f, "TOPRIGHT", -(ir + wTR), -(it + rt))
+    fill.bottom:ClearAllPoints()
+    fill.bottom:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", il + wBL, ib)
+    fill.bottom:SetPoint("TOPRIGHT", f, "BOTTOMRIGHT", -(ir + wBR), ib + rb)
+    anchor2(fill.mid, f, "TOPLEFT", il, -(it + rt), "BOTTOMRIGHT", -ir, ib + rb)
+    show[fill.top], show[fill.bottom], show[fill.mid] = rt > 0, rb > 0, true
+
+    -- Border lines run between the rounded corners (to the end at a square
+    -- one). At a square corner the side line stops one line-width short, so
+    -- it doesn't draw over the top / bottom line (no darker corner pixel).
+    local lines = s.lines
+    if lines then
+        local pxT, pxB = lines.TOP:GetHeight() or 0, lines.BOTTOM:GetHeight() or 0
+        if pxT <= 0 then pxT = 1 end
+        if pxB <= 0 then pxB = 1 end
+        local a = wTL > 0 and wTL or pxT
+        local b = wTR > 0 and wTR or pxT
+        local c = wBL > 0 and wBL or pxB
+        local d = wBR > 0 and wBR or pxB
+        lines.TOP:ClearAllPoints()
+        lines.TOP:SetPoint("TOPLEFT", f, "TOPLEFT", il + wTL, -it)
+        lines.TOP:SetPoint("TOPRIGHT", f, "TOPRIGHT", -(ir + wTR), -it)
+        lines.BOTTOM:ClearAllPoints()
+        lines.BOTTOM:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", il + wBL, ib)
+        lines.BOTTOM:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -(ir + wBR), ib)
+        anchor2(lines.LEFT, f, "TOPLEFT", il, -(it + a), "BOTTOMLEFT", il, ib + c)
+        anchor2(lines.RIGHT, f, "TOPRIGHT", -ir, -(it + b), "BOTTOMRIGHT", -ir, ib + d)
+        for _, line in pairs(lines) do show[line] = true end
+    end
+    applyPaint(s)
+    return true
+end
+
+-- Colour at fraction p (0-1) between two resolved colours.
+local function mixAt(c1, c2, a1, a2, p)
+    return c1.r + (c2.r - c1.r) * p, c1.g + (c2.g - c1.g) * p, c1.b + (c2.b - c1.b) * p, a1 + (a2 - a1) * p
+end
+
+-- One fill piece of a gradient: the colours at its own start and end.
+-- Texture:SetGradient(orientation, minColor, maxColor), as Theme.Gradient
+-- uses it (VERTICAL: minColor is the bottom, UNVERIFIED T15).
+local function gradientPiece(tex, g, p0, p1)
+    if Theme.gradientOK ~= false then
+        local r0, g0, b0, a0 = mixAt(g.c1, g.c2, g.a1, g.a2, p0)
+        local r1, g1, b1, a1 = mixAt(g.c1, g.c2, g.a1, g.a2, p1)
+        tex:SetVertexColor(1, 1, 1, 1)
+        local ok
+        if g.horizontal then
+            ok = pcall(tex.SetGradient, tex, "HORIZONTAL", CreateColor(r0, g0, b0, a0), CreateColor(r1, g1, b1, a1))
+        else
+            ok = pcall(tex.SetGradient, tex, "VERTICAL", CreateColor(r1, g1, b1, a1), CreateColor(r0, g0, b0, a0))
+        end
+        if ok then
+            Theme.gradientOK = true
+            return
+        end
+        Theme.gradientOK = false
+    end
+    tex:SetVertexColor(g.c1.r, g.c1.g, g.c1.b, g.a1)
+end
+
+-- A white ColorMixin stop (made once, on first use).
+local whiteStop
+local function WHITE_STOP()
+    whiteStop = whiteStop or CreateColor(1, 1, 1, 1)
+    return whiteStop
+end
+
+-- Paints every piece from the shape's stored colours.
+applyPaint = function(s)
+    local fill, show = s.fill, s.canShow
+    local fillOn = not s.hidden and (s.bg ~= nil or s.grad ~= nil)
+    if fillOn and s.grad then
+        local g = s.grad
+        local w, h = shapeSize(s)
+        local wTL, wTR, wBL, wBR, rt, rb = bands(s.r or 0, s.round or NO_CORNERS)
+        local len = g.horizontal and w or h
+        if len <= 0 then len = 1 end
+        -- Each piece's start and end along the gradient, in UI units
+        -- (from the left, or from the top), matching layoutShape's pieces.
+        local span = g.horizontal and {
+            TOPLEFT = { 0, wTL }, BOTTOMLEFT = { 0, wBL }, TOPRIGHT = { w - wTR, w }, BOTTOMRIGHT = { w - wBR, w },
+            top = { wTL, w - wTR }, bottom = { wBL, w - wBR }, mid = { 0, w },
+        } or {
+            TOPLEFT = { 0, rt }, TOPRIGHT = { 0, rt }, BOTTOMLEFT = { h - rb, h }, BOTTOMRIGHT = { h - rb, h },
+            top = { 0, rt }, bottom = { h - rb, h }, mid = { rt, h - rb },
+        }
+        s.gradUsed = true
+        for key, tex in pairs(fill) do
+            tex:SetShown(show[tex] and true or false)
+            local sp = span[key]
+            gradientPiece(tex, g, math.max(0, sp[1] / len), math.min(1, sp[2] / len))
+        end
+    elseif fillOn then
+        local cr, cg, cb, ca = Theme.Color(s.bg, s.bgAlpha)
+        -- After a gradient (a button changing kind), reset the gradient to
+        -- white first, so the flat colour wins however the two combine.
+        local reset = s.gradUsed and Theme.gradientOK and WHITE_STOP()
+        s.gradUsed = nil
+        for _, tex in pairs(fill) do
+            if reset then pcall(tex.SetGradient, tex, "HORIZONTAL", reset, reset) end
+            tex:SetVertexColor(cr, cg, cb, ca)
+            tex:SetShown(show[tex] and true or false)
+        end
+    else
+        for _, tex in pairs(fill) do tex:Hide() end
+    end
+    if s.lines then
+        local borderOn = not s.hidden and s.border ~= nil
+        local cr, cg, cb, ca
+        if borderOn then cr, cg, cb, ca = Theme.Color(s.border, s.borderAlpha) end
+        for _, tex in pairs(s.lines) do
+            if borderOn then tex:SetVertexColor(cr, cg, cb, ca) end
+            tex:SetShown(borderOn and show[tex] and true or false)
+        end
+        for _, tex in pairs(s.ring) do
+            if borderOn then tex:SetVertexColor(cr, cg, cb, ca) end
+            tex:SetShown(borderOn and show[tex] and true or false)
+        end
+    end
+end
+
+-- A frame's shapes follow its size (radius clamp, gradient stops).
+shapesSized = G(function(frame)
+    for _, s in ipairs(frame.esShapes) do
+        if not layoutShape(s) and s.grad then applyPaint(s) end
+    end
+end, "shape size")
+
+local Shape = {}
+Shape.__index = Shape
+
+-- bg / border: token name, colour table, or nil for none.
+function Shape:Paint(bg, bgAlpha, border, borderAlpha)
+    self.bg, self.bgAlpha, self.grad = bg, bgAlpha, nil
+    self.border, self.borderAlpha = border, borderAlpha
+    if not layoutShape(self) then applyPaint(self) end
+end
+
+-- A two-stop gradient fill across the whole shape. dir: "RIGHT" (c1 left,
+-- c2 right; also "HORIZONTAL"), "LEFT", "DOWN" (c1 top; also "VERTICAL"), "UP".
+-- alpha1 / alpha2 default to the colours' own alpha.
+function Shape:PaintGradient(dir, c1, c2, alpha1, alpha2, border, borderAlpha)
+    c1, c2 = Theme.Resolve(c1), Theme.Resolve(c2)
+    local a1 = (alpha1 or 1) * (c1.a or 1)
+    local a2 = (alpha2 or 1) * (c2.a or 1)
+    if dir == "LEFT" or dir == "UP" then c1, c2, a1, a2 = c2, c1, a2, a1 end
+    self.grad = { c1 = c1, c2 = c2, a1 = a1, a2 = a2, horizontal = not (dir == "DOWN" or dir == "UP" or dir == "VERTICAL") }
+    self.bg, self.bgAlpha = nil, nil
+    self.border, self.borderAlpha = border, borderAlpha
+    if not layoutShape(self) then applyPaint(self) end
+end
+
+function Shape:SetShown(on)
+    local hidden = not on
+    if hidden == (self.hidden or false) then return end
+    self.hidden = hidden
+    applyPaint(self)
+end
+function Shape:Show() self:SetShown(true) end
+function Shape:Hide() self:SetShown(false) end
+function Shape:IsShown() return not self.hidden end
+
+-- Changes the role (and corners); re-lays out at once.
+function Shape:SetRole(role, corners)
+    self.role = role or self.role
+    self.corners = cornerSet(corners)
+    layoutShape(self, true)
+end
+
+-- Insets from the frame's edges (number for all four, or left, right, top, bottom).
+function Shape:SetInsets(l, r, t, b)
+    l = l or 0
+    self.il, self.ir, self.it, self.ib = l, r or l, t or l, b or l
+    layoutShape(self, true)
+end
+
+-- The radius drawn right now (0 = square).
+function Shape:GetRadius() return self.r or 0 end
+
+-- Re-checks the radius (e.g. after the frame moved inside its parent, for "fit").
+function Shape:Relayout() layoutShape(self, true) end
+
+-- A rounded rectangle drawn on frame, e.g. a hover or selection highlight.
+-- opts: {
+--   role = "small" (see above), corners,
+--   inset = number or { left, right, top, bottom } (from the frame's edges),
+--   layer = "BACKGROUND", sublevel = 0,          the fill's draw layer
+--   border = true, borderLayer = "BORDER", borderSublevel = 7,
+-- }
+-- Draws nothing until painted: :Paint(bg, bgAlpha, border, borderAlpha) or
+-- :PaintGradient(...). :Show() / :Hide() / :SetShown(on) toggle it.
+-- The shape follows the frame's size by itself.
+function UI.RoundRect(frame, opts)
+    opts = opts or {}
+    local s = setmetatable({}, Shape)
+    s.frame = frame
+    s.role = opts.role or "small"
+    s.corners = cornerSet(opts.corners)
+    local ins = opts.inset
+    if type(ins) == "table" then
+        s.il, s.ir, s.it, s.ib = ins[1] or 0, ins[2] or 0, ins[3] or 0, ins[4] or 0
+    else
+        ins = ins or 0
+        s.il, s.ir, s.it, s.ib = ins, ins, ins, ins
+    end
+    s.canShow = {}
+    local layer, sub = opts.layer or "BACKGROUND", opts.sublevel or 0
+    s.fill = {}
+    for _, key in ipairs(CORNER_KEYS) do
+        s.fill[key] = frame:CreateTexture(nil, layer, nil, sub)
+    end
+    for _, key in ipairs({ "top", "mid", "bottom" }) do
+        local tex = frame:CreateTexture(nil, layer, nil, sub)
+        tex:SetColorTexture(1, 1, 1, 1)
+        s.fill[key] = tex
+    end
+    if opts.border then
+        local bl, bs = opts.borderLayer or "BORDER", opts.borderSublevel or 7
+        s.ring, s.lines = {}, {}
+        for _, key in ipairs(CORNER_KEYS) do
+            s.ring[key] = frame:CreateTexture(nil, bl, nil, bs)
+        end
+        for _, key in ipairs({ "TOP", "BOTTOM", "LEFT", "RIGHT" }) do
+            local tex = frame:CreateTexture(nil, bl, nil, bs)
+            tex:SetColorTexture(1, 1, 1, 1)
+            onePixel(tex, key == "TOP" or key == "BOTTOM")
+            s.lines[key] = tex
+        end
+    end
+    s.hidden = false
+    frame.esShapes = frame.esShapes or {}
+    table.insert(frame.esShapes, s)
+    if not frame.esShapesHooked then
+        frame.esShapesHooked = true
+        frame:HookScript("OnSizeChanged", shapesSized)
+    end
+    layoutShape(s, true)
+    return s
+end
+
+-- Gives a frame a rounded backdrop: fill + 1-pixel border, painted with
+-- UI.PaintBackdrop. role: see above (default "card"). corners: see above.
+-- Idempotent; calling again with a role changes the role.
+-- The shape is frame.esBd (a UI.RoundRect).
+function UI.Backdrop(frame, role, corners)
+    if frame.esBd then
+        if role then frame.esBd:SetRole(role, corners) end
+        return frame
+    end
+    frame.esBd = UI.RoundRect(frame, {
+        role = role or "card", corners = corners,
+        layer = "BACKGROUND", sublevel = -8, border = true,
+    })
     return frame
+end
+
+-- Changes a backdrop's role / corners (e.g. a page asking for "control").
+function UI.SetBackdropRole(frame, role, corners)
+    UI.Backdrop(frame)
+    frame.esBd:SetRole(role, corners)
+end
+
+-- The radius a frame's backdrop draws right now (0 = square or none).
+function UI.GetRadius(frame)
+    return frame.esBd and frame.esBd:GetRadius() or 0
 end
 
 -- bg / border: token name, colour table, or nil to hide.
 function UI.PaintBackdrop(frame, bg, bgAlpha, border, borderAlpha)
-    if bg then
-        Theme.Fill(frame.esBg, bg, bgAlpha)
-        frame.esBg:Show()
-    else
-        frame.esBg:Hide()
-    end
-    for _, edge in pairs(frame.esEdges) do
-        if border then
-            Theme.Fill(edge, border, borderAlpha)
-            edge:Show()
-        else
-            edge:Hide()
-        end
-    end
+    frame.esBd:Paint(bg, bgAlpha, border, borderAlpha)
+end
+
+-- A gradient fill (see Shape:PaintGradient) with an optional border.
+function UI.PaintBackdropGradient(frame, dir, c1, c2, alpha1, alpha2, border, borderAlpha)
+    frame.esBd:PaintGradient(dir, c1, c2, alpha1, alpha2, border, borderAlpha)
 end
 
 ---------------------------------------------------------------------------
@@ -256,9 +698,7 @@ function UI.Glyph(parent, kind, size, thickness)
     return f
 end
 
--- A tinted circle (dots, radio buttons).
--- UNVERIFIED (T15): the circle art is Blizzard's portrait mask used as a
--- plain texture; it is a built-in path, so a wrong look is visual only.
+-- A tinted circle (dots, radio buttons), from our disc art (Theme.CIRCLE).
 function UI.Dot(parent, size, color, layer)
     local tex = parent:CreateTexture(nil, layer or "ARTWORK")
     tex:SetTexture(Theme.CIRCLE)
@@ -274,11 +714,12 @@ end
 -- Panel / card
 ---------------------------------------------------------------------------
 
--- opts: { bg = token (default "panel"), border = token or false (default "line"), alpha }
+-- opts: { bg = token (default "panel"), border = token or false (default "line"), alpha,
+-- role = corner role (default "card"), corners }
 function UI.Panel(parent, opts)
     opts = opts or {}
     local f = CreateFrame("Frame", nil, parent)
-    UI.Backdrop(f)
+    UI.Backdrop(f, opts.role or "card", opts.corners)
     f.esBgToken = opts.bg or "panel"
     if opts.border == false then f.esBorderToken = nil else f.esBorderToken = opts.border or "line" end
     f.esAlpha = opts.alpha
@@ -304,20 +745,17 @@ end
 local function paintButton(b, t)
     local hover = b.esHover and b:IsEnabled()
     local kind = b.esKind
+    -- The hover shine keeps the button's own shape.
+    local bd = b.esBd
+    if b.esShine.role ~= bd.role or b.esShine.corners ~= bd.corners then
+        b.esShine:SetRole(bd.role, bd.corners)
+    end
     if kind == "primary" then
-        Theme.Gradient(b.esBg, "RIGHT", t.action, t.actionHi)
-        b.esBg:Show()
-        for _, edge in pairs(b.esEdges) do edge:Hide() end
+        UI.PaintBackdropGradient(b, "RIGHT", t.action, t.actionHi)
         b.esShine:SetShown(hover and true or false)
         b.esTextColor = "onAction"
     elseif kind == "ghost" then
-        if hover then
-            Theme.Fill(b.esBg, "raised")
-            b.esBg:Show()
-        else
-            b.esBg:Hide()
-        end
-        for _, edge in pairs(b.esEdges) do edge:Hide() end
+        UI.PaintBackdrop(b, hover and "raised" or nil, nil, nil)
         b.esShine:Hide()
         b.esTextColor = hover and "text" or "textDim"
     elseif kind == "danger" then
@@ -338,14 +776,16 @@ local function paintButton(b, t)
     if b.esLayout then b:esLayout() end
 end
 
-local function buttonBase(parent, opts)
+local WHITE = { r = 1, g = 1, b = 1, a = 1 }
+
+-- shape: the corner role ("control" for buttons, "pill" for chips).
+local function buttonBase(parent, opts, shape)
     local b = CreateFrame("Button", opts.name, parent)
     b:RegisterForClicks("AnyUp")
     b:SetMotionScriptsWhileDisabled(true)
-    UI.Backdrop(b)
-    b.esShine = b:CreateTexture(nil, "ARTWORK")
-    b.esShine:SetAllPoints()
-    b.esShine:SetColorTexture(1, 1, 1, 0.08)
+    UI.Backdrop(b, shape or "control")
+    b.esShine = UI.RoundRect(b, { role = shape or "control", layer = "ARTWORK" })
+    b.esShine:Paint(WHITE, 0.08)
     b.esShine:Hide()
     b.esText = b:CreateFontString(nil, "OVERLAY")
     b.esText:SetWordWrap(false)
@@ -504,7 +944,7 @@ end
 -- Methods: :SetOn(bool), :IsOn(), :SetLabel(text), :SetDot(color).
 function UI.Chip(parent, text, onToggle, opts)
     opts = opts or {}
-    local b = buttonBase(parent, {})
+    local b = buttonBase(parent, {}, "pill")
     b:SetHeight(T().controlHeight)
     b.esOn = opts.on and true or false
     if opts.dot then
@@ -548,25 +988,20 @@ end
 function UI.Segmented(parent, items, onSelect, opts)
     opts = opts or {}
     local f = CreateFrame("Frame", nil, parent)
-    UI.Backdrop(f)
+    UI.Backdrop(f, "pill")
     f.esButtons = {}
     f.esValue = opts.value
 
+    -- Pill-shaped segments inside the pill track (the mockups' .seg): the
+    -- selected one is tinted with a thin highlight ring, hover is a soft fill.
     local function paintSeg(b)
         local on = (b.esValue == f.esValue)
         if on then
-            Theme.Fill(b.esBg, "raised")
-            b.esBg:Show()
-            b.esUnder:Show()
-            Theme.Fill(b.esUnder, "highlight")
+            UI.PaintBackdrop(b, "highlight", 0.14, "highlight", 0.55)
+        elseif b.esHover then
+            UI.PaintBackdrop(b, "hover", nil, nil)
         else
-            if b.esHover then
-                Theme.Fill(b.esBg, "hover")
-                b.esBg:Show()
-            else
-                b.esBg:Hide()
-            end
-            b.esUnder:Hide()
+            UI.PaintBackdrop(b, nil, nil, nil)
         end
         Theme.ApplyFont(b.esText, "small")
         Theme.TextColor(b.esText, (on or b.esHover) and "text" or "textDim")
@@ -577,13 +1012,13 @@ function UI.Segmented(parent, items, onSelect, opts)
         local widest = 0
         for _, b in ipairs(self.esButtons) do
             if b:IsShown() then
-                widest = math.max(widest, b.esText:GetUnboundedStringWidth() + 20)
+                widest = math.max(widest, b.esText:GetUnboundedStringWidth() + 24)
             end
         end
         local x = 2
         for _, b in ipairs(self.esButtons) do
             if b:IsShown() then
-                local w = opts.equal and widest or (b.esText:GetUnboundedStringWidth() + 20)
+                local w = opts.equal and widest or (b.esText:GetUnboundedStringWidth() + 24)
                 b:ClearAllPoints()
                 b:SetPoint("TOPLEFT", self, "TOPLEFT", x, -2)
                 b:SetSize(w, h - 4)
@@ -599,12 +1034,7 @@ function UI.Segmented(parent, items, onSelect, opts)
             if not b then
                 b = CreateFrame("Button", nil, self)
                 b:RegisterForClicks("AnyUp")
-                b.esBg = b:CreateTexture(nil, "BACKGROUND")
-                b.esBg:SetAllPoints()
-                b.esUnder = b:CreateTexture(nil, "ARTWORK")
-                b.esUnder:SetPoint("BOTTOMLEFT")
-                b.esUnder:SetPoint("BOTTOMRIGHT")
-                b.esUnder:SetHeight(2)
+                UI.Backdrop(b, "pill")
                 b.esText = b:CreateFontString(nil, "OVERLAY")
                 b.esText:SetPoint("CENTER")
                 b.esText:SetWordWrap(false)
@@ -650,22 +1080,19 @@ end
 local function paintOption(b, t)
     local hover = b.esHover and b:IsEnabled()
     if b.esSelected then
-        UI.PaintBackdrop(b, "panel", nil, "highlight", 0.75)
-        b.esTint:Show()
-        Theme.Fill(b.esTint, "highlight", 0.10)
+        -- The panel with a 10% highlight tint, one opaque fill.
+        UI.PaintBackdrop(b, Theme.Mix(t.panel, t.highlight, 0.10), nil, "highlight", 0.75)
         b.esRadioRing:SetVertexColor(Theme.Color("highlight"))
         b.esRadioDot:Show()
     else
         UI.PaintBackdrop(b, "panel", nil, hover and "border2" or "line", nil)
-        b.esTint:Hide()
         b.esRadioRing:SetVertexColor(Theme.Color("border2"))
         b.esRadioDot:Hide()
     end
-    b.esRadioHole:SetVertexColor(Theme.Color("panel"))
     b.esRadioDot:SetVertexColor(Theme.Color("highlight"))
     if b.esSwatchFn then
         local c1, c2 = b.esSwatchFn(t)
-        Theme.Gradient(b.esSwatch, "RIGHT", c1, c2 or c1)
+        UI.PaintBackdropGradient(b.esSwatch, "RIGHT", c1, c2 or c1)
     end
     b:SetAlpha(b:IsEnabled() and 1 or 0.45)
 end
@@ -680,26 +1107,23 @@ function UI.OptionCard(parent, title, desc, onSelect, opts)
     b:RegisterForClicks("AnyUp")
     b:SetMotionScriptsWhileDisabled(true)
     b:SetHeight(opts.height or 56)
-    UI.Backdrop(b)
-    b.esTint = b:CreateTexture(nil, "BACKGROUND", nil, -7)
-    b.esTint:SetAllPoints()
+    UI.Backdrop(b, "card")
+    -- Radio: our 1-unit ring (14 units) with a disc in the middle when on.
     b.esRadioRing = b:CreateTexture(nil, "ARTWORK", nil, 1)
-    b.esRadioRing:SetTexture(Theme.CIRCLE)
-    b.esRadioRing:SetSize(16, 16)
-    b.esRadioRing:SetPoint("LEFT", b, "LEFT", 14, 0)
-    b.esRadioHole = b:CreateTexture(nil, "ARTWORK", nil, 2)
-    b.esRadioHole:SetTexture(Theme.CIRCLE)
-    b.esRadioHole:SetSize(12, 12)
-    b.esRadioHole:SetPoint("CENTER", b.esRadioRing)
+    b.esRadioRing:SetTexture(Theme.RING)
+    b.esRadioRing:SetSize(14, 14)
+    b.esRadioRing:SetPoint("LEFT", b, "LEFT", 15, 0)
     b.esRadioDot = b:CreateTexture(nil, "ARTWORK", nil, 3)
     b.esRadioDot:SetTexture(Theme.CIRCLE)
-    b.esRadioDot:SetSize(7, 7)
+    b.esRadioDot:SetSize(6, 6)
     b.esRadioDot:SetPoint("CENTER", b.esRadioRing)
     local textLeft = 42
     if opts.swatch then
-        b.esSwatch = b:CreateTexture(nil, "ARTWORK")
+        -- A rounded swatch (its own small frame so it can carry a shape).
+        b.esSwatch = CreateFrame("Frame", nil, b)
         b.esSwatch:SetSize(28, 28)
         b.esSwatch:SetPoint("LEFT", b, "LEFT", 40, 0)
+        UI.Backdrop(b.esSwatch, "small")
         b.esSwatchFn = opts.swatch
         textLeft = 78
     end
@@ -805,7 +1229,7 @@ function UI.Check(parent, label, onChange, opts)
     b.esBox = CreateFrame("Frame", nil, b)
     b.esBox:SetSize(16, 16)
     b.esBox:SetPoint("LEFT")
-    UI.Backdrop(b.esBox)
+    UI.Backdrop(b.esBox, "small")
     b.esMark = UI.Glyph(b.esBox, "check", 10, 2)
     b.esMark:SetPoint("CENTER")
     b.esText = b:CreateFontString(nil, "OVERLAY")
@@ -861,7 +1285,7 @@ function UI.Input(parent, opts)
     if opts.width then e:SetWidth(opts.width) end
     if opts.numeric then e:SetNumeric(true) end
     if opts.maxLetters then e:SetMaxLetters(opts.maxLetters) end
-    UI.Backdrop(e)
+    UI.Backdrop(e, "control")
     local left, right = 8, 8
     if opts.search then
         e.esMagnifier = e:CreateTexture(nil, "OVERLAY")
@@ -924,10 +1348,10 @@ end
 -- Money
 ---------------------------------------------------------------------------
 
--- UNVERIFIED (T15): tinted |T markup on the circle art (format from ChatFrameUtil.lua:156).
+-- UNVERIFIED (T15): tinted |T markup on our 32 px disc (format from ChatFrameUtil.lua:156).
 local function coinMarkup(color, size)
     local r, g, b = Theme.Color(color)
-    return string.format("|T%s:%d:%d:0:0:64:64:0:64:0:64:%d:%d:%d|t", Theme.CIRCLE, size, size,
+    return string.format("|T%s:%d:%d:0:0:32:32:0:32:0:32:%d:%d:%d|t", Theme.CIRCLE, size, size,
         math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5))
 end
 
@@ -1018,7 +1442,26 @@ function UI.MoneyInput(parent, opts)
     f.esCopper:SetPoint("LEFT", sl, "RIGHT", 6, 0)
     local cl = UI.Text(f, "small", "copper", { text = "c" })
     cl:SetPoint("LEFT", f.esCopper, "RIGHT", 3, 0)
-    f:SetWidth((opts.goldWidth or 64) + 34 + 34 + 50)
+    -- Silver and copper boxes fit "99" at any font size (6-unit text insets);
+    -- the group's width follows. Measured with an invisible font string.
+    f.esSilver:SetTextInsets(6, 6, 0, 0)
+    f.esCopper:SetTextInsets(6, 6, 0, 0)
+    local measure = f:CreateFontString(nil, "OVERLAY")
+    measure:SetAlpha(0)
+    measure:SetPoint("LEFT")
+    local function widthOf(text, role)
+        Theme.ApplyFont(measure, role)
+        measure:SetText(text)
+        return math.ceil(measure:GetUnboundedStringWidth() or 0)
+    end
+    Theme.Register(f, function(self)
+        local box = math.max(34, widthOf("99", "body") + 16)
+        self.esSilver:SetWidth(box)
+        self.esCopper:SetWidth(box)
+        local labels = widthOf("g", "small") + widthOf("s", "small") + widthOf("c", "small")
+        -- At least the old fixed width (gold + boxes + 50), so layouts keep their room.
+        self:SetWidth(self.esGold:GetWidth() + box * 2 + math.max(50, labels + 3 * 3 + 6 * 2))
+    end)
     -- Tab moves between the boxes.
     script(f.esGold, "OnTabPressed", function() f.esSilver:SetFocus() end, "money tab")
     script(f.esSilver, "OnTabPressed", function() f.esCopper:SetFocus() end, "money tab")
@@ -1052,8 +1495,7 @@ local PILL_COLOR = { good = "good", warn = "warn", bad = "bad", accent = "highli
 function UI.Pill(parent, text, kind)
     local f = CreateFrame("Frame", nil, parent)
     f:SetHeight(18)
-    f.esBg = f:CreateTexture(nil, "BACKGROUND")
-    f.esBg:SetAllPoints()
+    UI.Backdrop(f, "pill")
     f.esText = f:CreateFontString(nil, "OVERLAY")
     f.esText:SetPoint("CENTER")
     f.esText:SetWordWrap(false)
@@ -1061,9 +1503,9 @@ function UI.Pill(parent, text, kind)
     local function paint(self)
         local c = PILL_COLOR[self.esKind]
         if c then
-            Theme.Fill(self.esBg, c, 0.13)
+            UI.PaintBackdrop(self, c, 0.13, nil)
         else
-            Theme.Fill(self.esBg, "raised")
+            UI.PaintBackdrop(self, "raised", nil, nil)
         end
         Theme.ApplyFont(self.esText, "small")
         Theme.TextColor(self.esText, c or "textDim")
@@ -1085,13 +1527,19 @@ function UI.ProgressBar(parent, opts)
     opts = opts or {}
     local f = CreateFrame("Frame", nil, parent)
     f:SetHeight(opts.height or 8)
-    UI.Backdrop(f)
-    f.esFill = f:CreateTexture(nil, "ARTWORK")
+    UI.Backdrop(f, "pill")
+    -- The fill is a rounded child frame inside the track (pill, inset 1).
+    f.esFill = CreateFrame("Frame", nil, f)
     f.esFill:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
     f.esFill:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 1, 1)
     f.esFill:SetWidth(1)
+    UI.Backdrop(f.esFill, "pill")
     f.esValue = 0
-    f.esLabel = UI.Text(f, "small", "text", { justify = "CENTER" })
+    -- The label sits on a frame above the fill.
+    local top = CreateFrame("Frame", nil, f)
+    top:SetAllPoints()
+    top:SetFrameLevel(f.esFill:GetFrameLevel() + 1)
+    f.esLabel = UI.Text(top, "small", "text", { justify = "CENTER" })
     f.esLabel:SetPoint("CENTER")
     local function size(self)
         local w = math.max(1, (self:GetWidth() - 2) * self.esValue)
@@ -1105,7 +1553,7 @@ function UI.ProgressBar(parent, opts)
     function f:SetLabel(text) self.esLabel:SetText(text or "") end
     Theme.Register(f, function(self)
         UI.PaintBackdrop(self, "sunk", nil, "line", nil)
-        Theme.Gradient(self.esFill, "RIGHT", "accentA", "accentB")
+        UI.PaintBackdropGradient(self.esFill, "RIGHT", "accentA", "accentB")
     end)
     script(f, "OnSizeChanged", size, "progress size")
     return f
@@ -1115,12 +1563,40 @@ end
 function UI.ItemIcon(parent, size)
     local f = CreateFrame("Frame", nil, parent)
     f:SetSize(size or 28, size or 28)
-    UI.Backdrop(f)
+    UI.Backdrop(f, "control")
     f.esIcon = f:CreateTexture(nil, "ARTWORK")
     f.esIcon:SetPoint("TOPLEFT", 1, -1)
     f.esIcon:SetPoint("BOTTOMRIGHT", -1, 1)
     f.esIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    -- Rounded icon corners (our mask art) unless the corners are square. The
+    -- icon sits 1 unit inside the ring, so its corner radius is the ring's
+    -- minus 1; the mask is picked by that radius as a percent of the icon
+    -- size (mask-rounded-5 ... -50, steps of 5) so both curves match.
+    f.esMask = f:CreateMaskTexture()
+    f.esMask:SetAllPoints(f.esIcon)
     local function paint(self)
+        -- Worked out from the token (not the drawn shape, which may repaint
+        -- after us), clamped the same way: at most half the icon's size.
+        local outer = self:GetWidth() or size or 28
+        local r = math.min(UI.Radius("control") or 0, math.floor(outer / 2))
+        local inner = math.max(1, outer - 2)
+        local pct = 0
+        if r >= Theme.RADIUS_MIN then
+            pct = math.floor(((r - 1) / inner) * 100 / 5 + 0.5) * 5
+            pct = math.max(5, math.min(50, pct))
+        end
+        if pct ~= (self.esMaskPct or 0) then
+            if pct > 0 then
+                self.esMask:SetTexture(Theme.SHAPES .. "mask-rounded-" .. pct .. ".tga",
+                    "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+                if not self.esMasked then self.esIcon:AddMaskTexture(self.esMask) end
+                self.esMasked = true
+            elseif self.esMasked then
+                self.esIcon:RemoveMaskTexture(self.esMask)
+                self.esMasked = false
+            end
+            self.esMaskPct = pct
+        end
         local q = self.esQuality
         if q and C_Item and C_Item.GetItemQualityColor then
             local r, g, b = C_Item.GetItemQualityColor(q)
@@ -1146,7 +1622,7 @@ function UI.Stepper(parent, opts)
     local f = CreateFrame("Frame", nil, parent)
     local h = T().controlHeight + 4
     f:SetSize(h * 2 + 48, h)
-    UI.Backdrop(f)
+    UI.Backdrop(f, "control")
     f.esMin, f.esMax, f.esStep = opts.min or 1, opts.max or 9999, opts.step or 1
     f.esValue = opts.value or f.esMin
     f.esText = UI.Text(f, "number", "text", { justify = "CENTER" })
@@ -1183,21 +1659,30 @@ end
 -- Scroll list with row pooling
 ---------------------------------------------------------------------------
 
+-- Set in the Columns section: moves a header's columns clear of a list's
+-- scroll bar (followBar(columns, inset)).
+local followBar
+
+-- Row highlights are inset ROW_INSET units from the row's sides (and 1 from
+-- top and bottom) with the small radius, so they stay inside a card's
+-- rounded corners.
+local ROW_INSET = 4
+
 local function paintRow(row)
     local list = row.esList
     local selected = list.esSelectable and row.esItem ~= nil and list:esIsSelected(row.esItem)
     if selected then
+        row.esSel:Paint("highlight", 0.11)
         row.esSel:Show()
-        Theme.Fill(row.esSel, "highlight", 0.11)
+        UI.PaintBackdrop(row.esSelBar, "highlight", nil, nil)
         row.esSelBar:Show()
-        Theme.Fill(row.esSelBar, "highlight")
     else
         row.esSel:Hide()
         row.esSelBar:Hide()
     end
     if row.esHover and not selected then
+        row.esHoverTex:Paint("rowHover")
         row.esHoverTex:Show()
-        Theme.Fill(row.esHoverTex, "rowHover")
     else
         row.esHoverTex:Hide()
     end
@@ -1230,18 +1715,27 @@ function UI.ScrollList(parent, opts)
     f:SetClipsChildren(true)
     f:EnableMouseWheel(true)
 
-    -- Scroll bar: a Slider whose thumb we restyle.
-    -- UNVERIFIED (T15): thumb set from a file path, then recoloured; nil-checked.
+    -- Scroll bar: a Slider on a rounded track. The Slider's own thumb is
+    -- made invisible and sized to the visible fraction of the list; a
+    -- rounded pill frame anchored to it draws the thumb.
+    -- UNVERIFIED (T15): an invisible (alpha 0 colour) thumb still drags.
     local bar = CreateFrame("Slider", nil, f)
     bar:SetOrientation("VERTICAL")
     bar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -2)
     bar:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -1, 2)
-    bar:SetWidth(5)
-    bar.esTrack = bar:CreateTexture(nil, "BACKGROUND")
-    bar.esTrack:SetAllPoints()
-    bar:SetThumbTexture("Interface\\Buttons\\UI-SliderBar-Button-Vertical")
+    bar:SetWidth(6)
+    UI.Backdrop(bar, "pill")
+    -- Any texture will do for the thumb: it is made see-through below.
+    bar:SetThumbTexture(Theme.CIRCLE)
     local thumb = bar:GetThumbTexture()
-    if thumb then thumb:SetSize(5, 32) end
+    if thumb then
+        thumb:SetSize(6, 32)
+        thumb:SetColorTexture(0, 0, 0, 0)
+        bar.esThumb = CreateFrame("Frame", nil, bar)
+        bar.esThumb:SetPoint("TOPLEFT", thumb, "TOPLEFT")
+        bar.esThumb:SetPoint("BOTTOMRIGHT", thumb, "BOTTOMRIGHT")
+        UI.Backdrop(bar.esThumb, "pill")
+    end
     bar:SetMinMaxValues(0, 0)
     bar:SetValueStep(1)
     bar:SetObeyStepOnDrag(true)
@@ -1274,17 +1768,20 @@ function UI.ScrollList(parent, opts)
         row:RegisterForClicks("AnyUp")
         row:SetHeight(self.esRowHeight)
         row.esList = self
-        row.esHoverTex = row:CreateTexture(nil, "BACKGROUND", nil, 1)
-        row.esHoverTex:SetAllPoints()
-        row.esSel = row:CreateTexture(nil, "BACKGROUND", nil, 2)
-        row.esSel:SetAllPoints()
-        row.esSelBar = row:CreateTexture(nil, "ARTWORK", nil, 7)
-        row.esSelBar:SetPoint("TOPLEFT")
-        row.esSelBar:SetPoint("BOTTOMLEFT")
-        row.esSelBar:SetWidth(3)
+        -- Hover and selection: rounded, inset (see ROW_INSET).
+        local inset = { ROW_INSET, ROW_INSET, 1, 1 }
+        row.esHoverTex = UI.RoundRect(row, { role = "small", inset = inset, sublevel = 1 })
+        row.esSel = UI.RoundRect(row, { role = "small", inset = inset, sublevel = 2 })
+        -- The selection marker: a small pill inside the highlight's left end.
+        row.esSelBar = CreateFrame("Frame", nil, row)
+        row.esSelBar:SetPoint("TOPLEFT", row, "TOPLEFT", ROW_INSET + 2, -7)
+        row.esSelBar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", ROW_INSET + 2, 7)
+        row.esSelBar:SetWidth(4)
+        UI.Backdrop(row.esSelBar, "pill")
+        row.esSelBar:Hide()
         row.esLine = row:CreateTexture(nil, "BORDER")
-        row.esLine:SetPoint("BOTTOMLEFT")
-        row.esLine:SetPoint("BOTTOMRIGHT")
+        row.esLine:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", ROW_INSET, 0)
+        row.esLine:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -ROW_INSET, 0)
         onePixel(row.esLine, true)
         if self.esOpts.createRow then self.esOpts.createRow(row, self) end
         Theme.Register(row, paintRow)
@@ -1365,12 +1862,37 @@ function UI.ScrollList(parent, opts)
         self.esBar:SetMinMaxValues(0, maxOffset)
         self.esBar:SetValue(self.offset)
         self.esSyncing = false
-        self.esBar:SetShown(maxOffset > 0)
+        local barOn = maxOffset > 0
+        self.esBar:SetShown(barOn)
+        if barOn then self:esSizeThumb() end
+        -- Headers built from the rows' columns follow the bar's inset.
+        if barOn ~= self.esHeaderBar then
+            local seen, found = {}, false
+            for _, row in ipairs(self.esRows) do
+                local cols = row.esCols
+                if cols and not seen[cols] then
+                    seen[cols] = true
+                    found = true
+                    followBar(cols, barOn and 8 or 0)
+                end
+            end
+            if found then self.esHeaderBar = barOn end
+        end
         -- Empty state.
         local empty = #items == 0
         self.esEmptyTitle:SetShown(empty)
         self.esEmptyText:SetShown(empty)
     end
+
+    -- The thumb shows the visible fraction of the list (at least 20 units).
+    function f:esSizeThumb()
+        local th = self.esBar:GetThumbTexture()
+        local total, vis = #self.esItems, self:esVisibleRows()
+        local trackH = self.esBar:GetHeight() or 0
+        if not th or total <= vis or trackH <= 0 then return end
+        th:SetHeight(math.min(trackH, math.max(20, math.floor(trackH * vis / total + 0.5))))
+    end
+    bar:HookScript("OnSizeChanged", G(function() f:esSizeThumb() end, "list bar size"))
 
     function f:SetItems(items)
         self.esItems = items or {}
@@ -1429,9 +1951,8 @@ function UI.ScrollList(parent, opts)
         self:esLayout()
     end, "list size")
     Theme.Register(f, function(self)
-        Theme.Fill(self.esBar.esTrack, "sunk")
-        local th = self.esBar:GetThumbTexture()
-        if th then th:SetColorTexture(Theme.Color("border2")) end
+        UI.PaintBackdrop(self.esBar, "sunk", nil, nil)
+        if self.esBar.esThumb then UI.PaintBackdrop(self.esBar.esThumb, "border2", nil, nil) end
     end)
     f:SetEmpty(opts.emptyTitle, opts.emptyText)
     return f
@@ -1463,7 +1984,8 @@ local labelWidth = setmetatable({}, { __mode = "k" }) -- column table -> header 
 -- Works out every fixed column's width for the container's current width.
 local function columnWidths(container)
     local columns, opts = container.esCols, container.esColOpts
-    local padL, padR, gap = opts.padLeft or 10, opts.padRight or 10, opts.gap or 10
+    -- esExtraRight: a header kept clear of its list's scroll bar (followBar).
+    local padL, padR, gap = opts.padLeft or 10, (opts.padRight or 10) + (container.esExtraRight or 0), opts.gap or 10
     local widths, floors = {}, {}
     local fill
     local used = padL + padR
@@ -1566,6 +2088,18 @@ local function replaceAll(columns)
     end
 end
 
+-- A ScrollList built from these columns shows or hides its scroll bar:
+-- its rows are then inset by `inset` on the right, so every header row
+-- using the same columns table moves its columns by the same amount.
+followBar = function(columns, inset)
+    for h in pairs(headers) do
+        if h.esCols == columns and (h.esExtraRight or 0) ~= inset then
+            h.esExtraRight = inset
+            placeColumns(h, true)
+        end
+    end
+end
+
 function UI.PlaceColumns(container, columns, regions, opts)
     container.esCols = columns
     container.esColRegions = regions
@@ -1590,7 +2124,8 @@ end, "columns theme")
 -- the same columns table) is kept at least as wide as its label. Changing a
 -- label later (cell.esText:SetText) re-measures and re-places.
 function UI.HeaderRow(parent, columns, onSort, opts)
-    local f = UI.Panel(parent, { bg = "sunk", border = false })
+    -- "fit": square, but rounded where it sits in a card's rounded corner.
+    local f = UI.Panel(parent, { bg = "sunk", border = false, role = "fit" })
     f:SetHeight(26)
     f.esLine = UI.Divider(f, false, "line")
     f.esLine:SetPoint("BOTTOMLEFT")
@@ -1677,7 +2212,7 @@ local function getPopover()
     catcher:Hide()
     script(catcher, "OnClick", function() UI.ClosePopover() end, "popover catcher")
 
-    local p = UI.Panel(UIParent, { bg = "raised", border = "border" })
+    local p = UI.Panel(UIParent, { bg = "raised", border = "border", role = "control" })
     p:SetFrameStrata("FULLSCREEN_DIALOG")
     p:SetFrameLevel(catcher:GetFrameLevel() + 10)
     p:SetClampedToScreen(true)
@@ -1708,29 +2243,32 @@ local function getPopover()
     col:SetWidth(POPOVER_SCROLL_W)
     col:SetFrameLevel(p:GetFrameLevel() + 5)
     col:Hide()
-    col.esTrack = col:CreateTexture(nil, "ARTWORK")
+    -- Track and thumb are slim rounded pills (frames, so they can carry shapes).
+    col.esTrack = CreateFrame("Frame", nil, col)
     col.esTrack:SetPoint("TOP", col, "TOP", 0, -12)
     col.esTrack:SetPoint("BOTTOM", col, "BOTTOM", 0, 12)
-    col.esTrack:SetWidth(3)
-    col.esThumb = col:CreateTexture(nil, "OVERLAY")
-    col.esThumb:SetWidth(3)
+    col.esTrack:SetWidth(4)
+    UI.Backdrop(col.esTrack, "pill")
+    col.esThumb = CreateFrame("Frame", nil, col.esTrack)
+    col.esThumb:SetWidth(4)
+    UI.Backdrop(col.esThumb, "pill")
     col.esUp = UI.Glyph(col, "chevronUp", 7, 1.3)
     col.esUp:SetPoint("TOP", col, "TOP", 0, -3)
     col.esDown = UI.Glyph(col, "chevronDown", 7, 1.3)
     col.esDown:SetPoint("BOTTOM", col, "BOTTOM", 0, 3)
-    Theme.Register(col.esTrack, function(tex) Theme.Fill(tex, "line") end)
-    Theme.Register(col.esThumb, function(tex)
-        Theme.Fill(tex, col.esHover and "highlight" or "border2")
+    Theme.Register(col.esTrack, function(tr) UI.PaintBackdrop(tr, "line", nil, nil) end)
+    Theme.Register(col.esThumb, function(th)
+        UI.PaintBackdrop(th, col.esHover and "highlight" or "border2", nil, nil)
     end)
     Theme.Register(col.esUp, function(g) g:SetGlyphColor("textDim") end)
     Theme.Register(col.esDown, function(g) g:SetGlyphColor("textDim") end)
     col:HookScript("OnEnter", G(function(self)
         self.esHover = true
-        Theme.Fill(self.esThumb, "highlight")
+        UI.PaintBackdrop(self.esThumb, "highlight", nil, nil)
     end, "popover track enter"))
     col:HookScript("OnLeave", G(function(self)
         self.esHover = false
-        Theme.Fill(self.esThumb, "border2")
+        UI.PaintBackdrop(self.esThumb, "border2", nil, nil)
     end, "popover track leave"))
     script(col, "OnClick", function(self)
         local top, bottom = self.esThumb:GetTop(), self.esThumb:GetBottom()
@@ -1770,8 +2308,9 @@ local function getPopover()
         if row then return row end
         row = CreateFrame("Button", nil, self)
         row:RegisterForClicks("AnyUp")
-        row.esBg = row:CreateTexture(nil, "BACKGROUND")
-        row.esBg:SetAllPoints()
+        -- Hover: a rounded highlight inset inside the menu's rounded corners.
+        row.esBg = UI.RoundRect(row, { role = "small", inset = { 3, 3, 1, 1 } })
+        row.esBg:Paint("highlight", 0.14)
         row.esBg:Hide()
         row.esText = UI.Text(row, "body", "text")
         row.esText:SetPoint("LEFT", row, "LEFT", 10, 0)
@@ -1779,8 +2318,8 @@ local function getPopover()
         row.esCheck = UI.Glyph(row, "check", 9, 1.6)
         row.esCheck:SetPoint("RIGHT", row, "RIGHT", -10, 0)
         row:HookScript("OnEnter", G(function(r)
+            r.esBg:Paint("highlight", 0.14)
             r.esBg:Show()
-            Theme.Fill(r.esBg, "highlight", 0.14)
             if r.esTip then
                 GameTooltip:SetOwner(r, "ANCHOR_RIGHT")
                 GameTooltip:SetText(r.esTip, Theme.Color("text"))

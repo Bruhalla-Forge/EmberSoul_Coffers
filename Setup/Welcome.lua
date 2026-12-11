@@ -215,7 +215,7 @@ local function buildStep2(p)
     local anchor = h1
     if daylight then
         local note = CreateFrame("Frame", nil, p)
-        UI.Backdrop(note)
+        UI.Backdrop(note, "control")
         note:SetPoint("TOPLEFT", h1, "BOTTOMLEFT", 0, -10)
         note:SetPoint("RIGHT", p, "RIGHT")
         note:SetHeight(32)
@@ -265,6 +265,10 @@ local function buildStep3(p)
 
     p.esDot = UI.Dot(card, 10, "good")
     p.esDot:SetPoint("LEFT", card, "LEFT", 14, 0)
+    -- A soft halo round the dot, as the mockup's status dot.
+    p.esHalo = UI.Dot(card, 18, "good", "BORDER")
+    p.esHalo:SetPoint("CENTER", p.esDot)
+    p.esHalo:SetAlpha(0.15)
 
     p.esChange = UI.Button(card, "Change", function()
         state.picking = not state.picking
@@ -346,6 +350,8 @@ local function refreshStep3(p)
     p.esSub:SetText(sub)
     p.esDot.esColor = dot
     p.esDot:SetVertexColor(Theme.Color(dot))
+    p.esHalo.esColor = dot
+    p.esHalo:SetVertexColor(Theme.Color(dot))
 
     local picking = state.picking or not regionKnown()
     p.esPicker:SetShown(picking)
@@ -371,9 +377,9 @@ local function paintPips(t)
         pip:SetPoint("LEFT", frame.esPipBox, "LEFT", x, 0)
         pip:SetWidth(w)
         if i <= state.step then
-            Theme.Gradient(pip, "RIGHT", t.accentA, t.accentB)
+            pip.esShape:PaintGradient("RIGHT", t.accentA, t.accentB)
         else
-            Theme.Fill(pip, "line")
+            pip.esShape:Paint("line")
         end
         x = x + w + 6
     end
@@ -416,9 +422,19 @@ local function build()
     -- Fail-safe: if we turn off, the setup window goes away too.
     ns.AddUndo("hide welcome", function() f:Hide() end)
 
-    UI.Backdrop(f)
+    -- 2-px top edge, accentA into accentB, between the rounded top corners.
+    local edge = f:CreateTexture(nil, "ARTWORK")
+    edge:SetHeight(2)
+
+    UI.Backdrop(f, "window")
     Theme.Register(f, function(self, t)
         UI.PaintBackdrop(self, "bg", 0.97, "line", nil)
+        -- The radius follows the look, so the edge is re-inset on every paint.
+        local r = UI.GetRadius(self)
+        edge:ClearAllPoints()
+        edge:SetPoint("TOPLEFT", self, "TOPLEFT", r, 0)
+        edge:SetPoint("TOPRIGHT", self, "TOPRIGHT", -r, 0)
+        Theme.Gradient(edge, "RIGHT", t.accentA, t.accentB)
         self:SetScale(t.scale or 1)
     end)
     UI.Script(f, "OnDragStart", function(self) self:StartMoving() end, "welcome drag")
@@ -430,13 +446,6 @@ local function build()
         end
         finished = false
     end, "welcome hide")
-
-    -- 2-px top edge, accentA into accentB.
-    local edge = f:CreateTexture(nil, "ARTWORK")
-    edge:SetPoint("TOPLEFT")
-    edge:SetPoint("TOPRIGHT")
-    edge:SetHeight(2)
-    Theme.Register(edge, function(self, t) Theme.Gradient(self, "RIGHT", t.accentA, t.accentB) end)
 
     -- Title row: emblem, "EmberSoul Coffers setup", step pips, close.
     local emblem = f:CreateTexture(nil, "ARTWORK")
@@ -460,9 +469,11 @@ local function build()
     f.esPipBox:SetSize(120, 4)
     f.esPipBox:SetPoint("RIGHT", close, "LEFT", -10, 0)
     f.esPips = {}
+    -- Each pip is a small frame carrying a fully round (pill) shape.
     for i = 1, 3 do
-        local pip = f.esPipBox:CreateTexture(nil, "ARTWORK")
+        local pip = CreateFrame("Frame", nil, f.esPipBox)
         pip:SetHeight(4)
+        pip.esShape = UI.RoundRect(pip, { role = "pill", layer = "ARTWORK" })
         f.esPips[i] = pip
     end
     onTheme(f, paintPips)

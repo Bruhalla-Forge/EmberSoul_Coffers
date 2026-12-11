@@ -205,11 +205,21 @@ local function buildBar()
     bar.esText:SetPoint("LEFT", bar.esEmblem, "RIGHT", 8, 0)
     bar.esText:SetPoint("RIGHT", bar.esButton, "LEFT", -8, 0)
     bar.esProgress = UI.ProgressBar(bar, { height = 4 })
-    bar.esProgress:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 1, 1)
-    bar.esProgress:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", -1, 1)
     bar.esProgress:Hide()
+    -- The progress strip stays between the bar's rounded bottom corners.
+    local function placeProgress()
+        bar.esBd:Relayout()
+        local inset = math.max(1, UI.GetRadius(bar))
+        bar.esProgress:ClearAllPoints()
+        bar.esProgress:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", inset, 1)
+        bar.esProgress:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", -inset, 1)
+    end
+    -- Keyed on its own table: bar and esProgress keep their own paints.
+    bar.esPlacer = {}
+    Theme.Register(bar.esPlacer, placeProgress)
     -- The countdown only ticks while the bar is shown.
     UI.Script(bar, "OnShow", function()
+        placeProgress()
         refreshBar()
         if barTicker then barTicker:Cancel() end
         barTicker = ns.NewTicker(20, refreshBar, nil, "AH scan bar tick")

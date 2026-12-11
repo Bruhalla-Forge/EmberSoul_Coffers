@@ -196,7 +196,8 @@ local function makeBase(parent, opts)
     c.esGuide:SetWidth(1)
     c.esGuide:Hide()
     c.esHoverDots = {}
-    local box = UI.Panel(c, { bg = "raised", border = "border2" })
+    -- A small rounded readout box (control radius, like the mockup's tooltip).
+    local box = UI.Panel(c, { bg = "raised", border = "border2", role = "control" })
     box:SetFrameLevel(c:GetFrameLevel() + 20)
     box:Hide()
     box.esTitle = UI.Text(box, "small", "textDim")

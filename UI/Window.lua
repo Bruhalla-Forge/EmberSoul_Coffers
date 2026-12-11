@@ -464,16 +464,16 @@ end
 local function paintNavItem(b, t)
     local on = b.esActive
     if on then
-        Theme.Gradient(b.esBg, "RIGHT", "highlight", "highlight", 0.16, 0.02)
-        b.esBg:Show()
-        Theme.Gradient(b.esMarker, "DOWN", "highlight", "highlight2")
+        b.esHl:PaintGradient("RIGHT", "highlight", "highlight", 0.16, 0.02)
+        b.esHl:Show()
+        b.esMarker:PaintGradient("DOWN", "highlight", "highlight2")
         b.esMarker:Show()
     elseif b.esHover then
-        Theme.Fill(b.esBg, "hover")
-        b.esBg:Show()
+        b.esHl:Paint("hover")
+        b.esHl:Show()
         b.esMarker:Hide()
     else
-        b.esBg:Hide()
+        b.esHl:Hide()
         b.esMarker:Hide()
     end
     Theme.ApplyFont(b.esText, "body")
@@ -492,12 +492,15 @@ local function navItem(i)
     b:SetHeight(NAV_ITEM_H)
     b:SetPoint("TOPLEFT", nav, "TOPLEFT", 8, -12 - (i - 1) * (NAV_ITEM_H + NAV_GAP))
     b:SetPoint("TOPRIGHT", nav, "TOPRIGHT", -8, -12 - (i - 1) * (NAV_ITEM_H + NAV_GAP))
-    b.esBg = b:CreateTexture(nil, "BACKGROUND")
-    b.esBg:SetAllPoints()
-    b.esMarker = b:CreateTexture(nil, "ARTWORK")
-    b.esMarker:SetWidth(3)
-    b.esMarker:SetPoint("TOPLEFT", b, "TOPLEFT", -8, -8)
-    b.esMarker:SetPoint("BOTTOMLEFT", b, "BOTTOMLEFT", -8, 8)
+    -- Selected / hover background: a rounded rect at the control radius.
+    b.esHl = UI.RoundRect(b, { role = "control" })
+    -- Selected marker: a 3-unit bar on the nav's left edge, its right-hand
+    -- corners rounded (the mockup's 0 3px 3px 0; square when corners are sharp).
+    local mf = CreateFrame("Frame", nil, b)
+    mf:SetWidth(3)
+    mf:SetPoint("TOPLEFT", b, "TOPLEFT", -8, -8)
+    mf:SetPoint("BOTTOMLEFT", b, "BOTTOMLEFT", -8, 8)
+    b.esMarker = UI.RoundRect(mf, { role = "small", corners = "RIGHT", layer = "ARTWORK" })
     b.esIcon = b:CreateTexture(nil, "ARTWORK")
     b.esIcon:SetSize(16, 16)
     b.esIcon:SetPoint("LEFT", b, "LEFT", 12, 0)
@@ -819,6 +822,28 @@ Window.RegisterNavGroup("ah", { title = "Auction House", order = 20 })
 -- Building the frame (once, on first show)
 ---------------------------------------------------------------------------
 
+-- Fits the window's chrome to its corner radius (re-read on every paint,
+-- since the radius follows the look):
+--   * the 2-px top edge stops where the rounded top corners begin: a few
+--     pixels in from the curve's start, so it never pokes past the ring,
+--   * the resize grip moves in a little on larger radii,
+--   * the "fit" shapes (title glow, nav, status bar) re-check which of
+--     their corners sit inside the window's rounded corners.
+local function layoutChrome(f)
+    local r = UI.GetRadius(f)
+    local inset = 0
+    if r > 0 then inset = r - math.floor(math.sqrt(r - 1)) end
+    f.esEdge:ClearAllPoints()
+    f.esEdge:SetPoint("TOPLEFT", f, "TOPLEFT", inset, 0)
+    f.esEdge:SetPoint("TOPRIGHT", f, "TOPRIGHT", -inset, 0)
+    local g = 3 + math.floor(r / 6)
+    f.esGrip:ClearAllPoints()
+    f.esGrip:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -g, g)
+    f.esBar.esGlow:Relayout()
+    f.esNav.esBd:Relayout()
+    f.esStatusBar.esBd:Relayout()
+end
+
 local function paintWindow(f, t)
     local scale = math.max(0.5, math.min(2, tonumber(t.scale) or 1))
     if math.abs(f:GetScale() - scale) > 0.001 then
@@ -829,10 +854,11 @@ local function paintWindow(f, t)
     UI.PaintBackdrop(f, "bg", t.bgAlpha, "border", nil)
     Theme.Gradient(f.esEdge, "RIGHT", t.accentA, t.accentB)
     local bar = f.esBar
-    Theme.Gradient(bar.esGlow, "DOWN", t.highlight, t.highlight, 0.08, 0)
+    bar.esGlow:PaintGradient("DOWN", "highlight", "highlight", 0.08, 0)
     f.esEmblemFile = Theme.SetEmblem(bar.esEmblem)
     UI.PaintBackdrop(f.esNav, "sunk", t.bgAlpha, nil)
     UI.PaintBackdrop(f.esStatusBar, "sunk", t.bgAlpha, nil)
+    layoutChrome(f)
 end
 
 local function build()
@@ -846,7 +872,7 @@ local function build()
     f:SetMovable(true)
     f:SetResizable(true)
     f:EnableMouse(true)
-    UI.Backdrop(f)
+    UI.Backdrop(f, "window")
     frame = f
     Window.frame = f
     tinsert(UISpecialFrames, FRAME_NAME)
@@ -866,8 +892,8 @@ local function build()
     bar:SetHeight(TITLE_H)
     bar:EnableMouse(true)
     bar:RegisterForDrag("LeftButton")
-    bar.esGlow = bar:CreateTexture(nil, "BACKGROUND")
-    bar.esGlow:SetAllPoints()
+    -- The glow follows the window's rounded top corners ("fit").
+    bar.esGlow = UI.RoundRect(bar, { role = "fit" })
     local rule = UI.Divider(bar, false, "line")
     rule:SetPoint("BOTTOMLEFT")
     rule:SetPoint("BOTTOMRIGHT")
@@ -898,7 +924,7 @@ local function build()
     sb:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 1, 1)
     sb:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -1, 1)
     sb:SetHeight(STATUS_H - 1)
-    UI.Backdrop(sb)
+    UI.Backdrop(sb, "fit")   -- rounded only in the window's bottom corners
     local sbRule = UI.Divider(sb, false, "line")
     sbRule:SetPoint("TOPLEFT")
     sbRule:SetPoint("TOPRIGHT")
@@ -961,7 +987,7 @@ local function build()
     nav:SetPoint("TOPLEFT", bar, "BOTTOMLEFT", 0, 0)
     nav:SetPoint("BOTTOMLEFT", sb, "TOPLEFT", 0, 0)
     nav:SetWidth(NAV_W)
-    UI.Backdrop(nav)
+    UI.Backdrop(nav, "fit")   -- square unless it reaches a window corner
     local navRule = UI.Divider(nav, true, "line")
     navRule:SetPoint("TOPRIGHT")
     navRule:SetPoint("BOTTOMRIGHT")
@@ -1002,6 +1028,7 @@ local function build()
     UI.Script(f, "OnShow", function()
         closing = false
         applySize()   -- the screen or UI scale may have changed while hidden
+        layoutChrome(f)   -- positions are known now, so "fit" corners resolve
         local page = current and pages[current]
         if page and page.built then pageVisible(page) end
         ns.Fire("WindowShown")

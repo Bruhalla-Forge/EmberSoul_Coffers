@@ -117,6 +117,16 @@ Overrides apply after the player's own look, in the order sources first called. 
 
 If a font file fails to load, that text falls back to the game's font. Players can also pick the game's font for headings or text in Settings; that choice is saved with their look, and an override from your addon still wins over it.
 
+**Corner tokens** (numbers, in UI units). Players pick Sharp, Soft or Round corners; the defaults below are for Soft (Round: 14, 12, 8, 6; Sharp: all 0). A radius never gets bigger than half the frame's height or width (a frame rounded on one side only, such as the status bar, may use its whole height), and the largest drawn is 16.
+
+| Token | Default | Used for |
+|---|---|---|
+| `radiusWindow` | `10` | The main window |
+| `radiusCard` | `8` | Cards and panels |
+| `radiusControl` | `6` | Buttons, inputs, dropdowns, menus |
+| `radiusSmall` | `4` | Tags and row highlights |
+| `radiusPill` | `99` | Chips, tab switches and status pills: fully round (half their height). Set `0` for square ones |
+
 Example: restyle EmberSoul Coffers from your UI addon.
 
 ```lua

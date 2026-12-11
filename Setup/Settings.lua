@@ -3,7 +3,7 @@
 -- A canvas category (Settings.RegisterCanvasLayoutCategory + RegisterAddOnCategory,
 -- Blizzard_Settings.lua:134-168), drawn with our own widgets:
 --   left:  who runs the Auction House window, tooltip lines, alerts;
---   right: colour scheme, fonts, window scale and motion.
+--   right: colour scheme, fonts, window scale, motion and corners.
 -- Changes apply at once. Before setup is done the page only offers to open
 -- setup. In combat ns.Options.Open opens our window instead (T14).
 
@@ -80,17 +80,16 @@ local function swatchButton(parent, which, title)
     local b = CreateFrame("Button", nil, parent)
     b:SetSize(40, 22)
     b:RegisterForClicks("AnyUp")
-    UI.Backdrop(b)
-    b.esFill = b:CreateTexture(nil, "ARTWORK")
-    b.esFill:SetPoint("TOPLEFT", 3, -3)
-    b.esFill:SetPoint("BOTTOMRIGHT", -3, 3)
+    UI.Backdrop(b, "control")
+    -- The colour itself: a rounded fill 3 units inside the frame.
+    b.esFill = UI.RoundRect(b, { role = "small", inset = 3, layer = "ARTWORK" })
     local function paint(self)
         UI.PaintBackdrop(self, "sunk", nil, self.esHover and "border2" or "border", nil)
         local stop = Data.ready and Data.Look()[which]
         if type(stop) == "table" and type(stop[1]) == "number" then
-            self.esFill:SetColorTexture(stop[1], stop[2] or 0, stop[3] or 0, 1)
+            self.esFill:Paint({ r = stop[1], g = stop[2] or 0, b = stop[3] or 0, a = 1 })
         else
-            Theme.Fill(self.esFill, which == "a" and "ember" or "soul")
+            self.esFill:Paint(which == "a" and "ember" or "soul")
         end
     end
     b.esPaint = paint
@@ -263,6 +262,15 @@ local function buildRight(col)
         { value = "full", label = "Full" },
     }, function(value) saveLook({ motion = value }) end)
     c.motion:SetPoint("LEFT", motionRow, "LEFT", 84, 0)
+
+    -- Corner rounding of every panel, card and button (look.corner).
+    local cornerRow = labelledRow(col, motionRow, "Corners")
+    c.corner = UI.Segmented(cornerRow, {
+        { value = "sharp", label = "Sharp" },
+        { value = "soft", label = "Soft" },
+        { value = "round", label = "Round" },
+    }, function(value) saveLook({ corner = value }) end)
+    c.corner:SetPoint("LEFT", cornerRow, "LEFT", 84, 0)
 end
 
 local function build()
@@ -341,6 +349,9 @@ local function sync()
     c.fontSize:SetValue(tonumber(look.fontSize) or 13)
     c.scale:SetValue(math.floor((tonumber(look.scale) or 1) * 100 + 0.5))
     c.motion:SetValue(look.motion or "full")
+    local corner = look.corner
+    if corner ~= "sharp" and corner ~= "round" then corner = "soft" end
+    c.corner:SetValue(corner)
 end
 
 local function syncIfShown()

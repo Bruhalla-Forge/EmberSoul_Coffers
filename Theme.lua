@@ -23,8 +23,15 @@ Theme.FONT_BODY = MEDIA .. "Fonts\\Inter.ttf"
 Theme.EMBLEM_TGA = MEDIA .. "emblem-64.tga"
 Theme.EMBLEM_PNG = MEDIA .. "emblem-64.png"
 Theme.LOGO = MEDIA .. "logo.png"
--- A white circle, used tinted for dots, radio buttons and coin markers.
-Theme.CIRCLE = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
+-- Our own shape art (white, alpha = coverage), drawn tinted.
+Theme.SHAPES = MEDIA .. "Shapes\\"
+-- A white disc (32 px), used tinted for dots, radio dots and coin markers.
+Theme.CIRCLE = Theme.SHAPES .. "disc.tga"
+-- A 1-unit ring for a 14-unit circle (radio buttons).
+Theme.RING = Theme.SHAPES .. "ring-7.tga"
+-- Corner quadrants (corner-fill-R / corner-ring-R) exist for every whole
+-- radius R in this range, in UI units.
+Theme.RADIUS_MIN, Theme.RADIUS_MAX = 2, 16
 
 ---------------------------------------------------------------------------
 -- Colour helpers. A colour is { r =, g =, b =, a = } with 0-1 channels.
@@ -94,6 +101,16 @@ local COLOR_TOKENS = {
 local IS_COLOR = {}
 for _, k in ipairs(COLOR_TOKENS) do IS_COLOR[k] = true end
 Theme.COLOR_TOKENS = COLOR_TOKENS
+
+-- Corner radii by look.corner, in UI units: the window, cards and panels,
+-- controls (buttons, inputs, dropdowns, popovers) and small things (tags,
+-- row highlights). Pill-shaped things (chips, segmented controls, status
+-- pills) are fully round: radiusPill only caps them (half their height wins).
+local RADII = {
+    sharp = { window = 0, card = 0, control = 0, small = 0, pill = 0 },
+    soft = { window = 10, card = 8, control = 6, small = 4, pill = 99 },
+    round = { window = 14, card = 12, control = 8, small = 6, pill = 99 },
+}
 
 -- Motion levels (plan section 4). Seconds and pixels.
 local MOTION = {
@@ -192,7 +209,10 @@ local function build()
     t.bgAlpha = math.max(0, math.min(1, (tonumber(look.opacity) or 95) / 100))
     t.gradStrength = math.max(0, math.min(1, (tonumber(look.strength) or 60) / 100))
     t.gradDir = look.dir or "HORIZONTAL"
-    t.corner = look.corner or "soft"
+    t.corner = RADII[look.corner] and look.corner or "soft"
+    local rad = RADII[t.corner]
+    t.radiusWindow, t.radiusCard, t.radiusControl = rad.window, rad.card, rad.control
+    t.radiusSmall, t.radiusPill = rad.small, rad.pill
     t.scale = tonumber(look.scale) or 1
 
     -- Fonts: tokens so another addon (Nick's EmberSoul UI) can swap them.

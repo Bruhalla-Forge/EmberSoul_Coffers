@@ -1058,7 +1058,9 @@ end
 ---------------------------------------------------------------------------
 
 local function stat(parent, label)
-    local f = UI.Panel(parent, { bg = "raised", border = false })
+    -- A tile inside the detail card: one step rounder than square, a step
+    -- less than the card (the mockup's 8px tiles in a 10px card).
+    local f = UI.Panel(parent, { bg = "raised", border = false, role = "control" })
     f:SetHeight(40)
     f.esLabel = UI.Label(f, label)
     f.esLabel:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -6)
