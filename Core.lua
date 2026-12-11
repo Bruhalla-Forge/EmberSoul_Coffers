@@ -604,7 +604,7 @@ end, "choose the colour scheme")
 ns.RegisterSlash("reset", function()
     if ns.Window.ResetPosition then
         ns.Window.ResetPosition()
-        ns.Print("window position reset.")
+        ns.Print("window position and size reset.")
     end
 end, "put the window back in the middle of the screen")
 

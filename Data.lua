@@ -63,7 +63,7 @@ local DEFAULTS = {
         alerts = { undercut = true },
         ahCutPct = 5,
         ahCutMeasured = false,
-        window = { point = "CENTER", x = 0, y = 0, page = "overview" },
+        window = { point = "CENTER", x = 0, y = 0, page = "overview", w = 1200, h = 760 },
     },
     looks = { Default = LOOK_DEFAULTS },
     lookByChar = {},

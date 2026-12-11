@@ -31,13 +31,20 @@ local REPLY_SECONDS = 10   -- how long we wait for the AH to answer a buy
 local DETAIL_WIDTH = 270
 local ROW_HEIGHT = 34
 
+-- Fixed columns are sized to their content (a count, a g/s/c price, a
+-- "+12%" pill); header labels are kept short (a column is never narrower
+-- than its label plus the sort arrow, see UI.HeaderRow). The
+-- item cell (icon + name) takes the rest, at least minWidth: in a small
+-- window the price columns give up a little width first, but keep room
+-- for a full "12g 34s 56c" price.
 local COLUMNS = {
-    { key = "name", label = "Item", width = "fill" },
-    { key = "listed", label = "Listed", width = 50, justify = "RIGHT", sortable = true },
-    { key = "lowest", label = "Lowest each", width = 86, justify = "RIGHT", sortable = true },
-    { key = "usual", label = "Usual price", width = 86, justify = "RIGHT", sortable = true },
-    { key = "pct", label = "vs usual", width = 56, justify = "RIGHT", sortable = true },
+    { key = "name", label = "Item", width = "fill", minWidth = 120 },
+    { key = "listed", label = "Listed", width = 48, justify = "RIGHT", sortable = true },
+    { key = "lowest", label = "Lowest", width = 84, minWidth = 72, justify = "RIGHT", sortable = true },
+    { key = "usual", label = "Usual", width = 84, minWidth = 72, justify = "RIGHT", sortable = true },
+    { key = "pct", label = "vs usual", width = 60, justify = "RIGHT", sortable = true },
 }
+local COLUMN_OPTS = { padLeft = 10, padRight = 8, gap = 8 }
 
 -- Quality filters sent with every browse query (the game's own defaults:
 -- every quality on). Only names that exist in this client's enum are used.
@@ -1092,7 +1099,7 @@ local function openCategoryMenu(chip)
         chip:SetLabel(S.category and S.category.label or "All categories")
         chip:SetOn(S.category ~= nil)
         researchIfActive()
-    end, { width = 200, maxRows = 16 })
+    end, { width = 200 }) -- rows: as many as fit on screen (the popover's default)
 end
 
 local function buildList(card)
@@ -1100,7 +1107,7 @@ local function buildList(card)
         S.sortKey, S.sortAsc = key, asc
         applyView()
         updateList()
-    end)
+    end, COLUMN_OPTS)
     header:SetPoint("TOPLEFT", card, "TOPLEFT", 1, -1)
     header:SetPoint("TOPRIGHT", card, "TOPRIGHT", -1, -1)
 
@@ -1117,6 +1124,8 @@ local function buildList(card)
         { kind = "ghost", height = 22, tooltip = "More results",
           tooltipBody = "The auction house sends results in pages. This asks for the next page." })
     S.moreButton:SetPoint("RIGHT", footer, "RIGHT", -6, 0)
+    -- The count stops short of the button (cut with "..." rather than overlap).
+    S.countText:SetPoint("RIGHT", S.moreButton, "LEFT", -10, 0)
 
     local list = UI.ScrollList(card, {
         rowHeight = ROW_HEIGHT,
@@ -1140,7 +1149,7 @@ local function buildList(card)
                 usual = UI.Money(row, "number", "textDim"),
                 pct = UI.Pill(row, "-", "neutral"),
             }
-            UI.PlaceColumns(row, COLUMNS, row.esCells)
+            UI.PlaceColumns(row, COLUMNS, row.esCells, COLUMN_OPTS)
         end,
         updateRow = function(row, r)
             row.esIcon:SetItem(r.icon, r.quality)
@@ -1151,6 +1160,12 @@ local function buildList(card)
                 kind = (kind ~= "" and (kind .. " · ") or "") .. (r.isCommodity and "stackable" or "single listing")
             end
             row.esKind:SetText(kind)
+            -- Narrow item column: show one part rather than a cut-off line.
+            local kw = row.esKind:GetWidth() or 0
+            if r.loaded and kw > 0 and row.esKind:GetUnboundedStringWidth() > kw then
+                local sub = r.subType
+                row.esKind:SetText((sub and sub ~= "") and sub or (r.isCommodity and "stackable" or "single listing"))
+            end
             row.esCells.listed:SetText(count(r.qty))
             row.esCells.lowest:SetMoney(r.min)
             row.esCells.usual:SetMoney(r.usual)

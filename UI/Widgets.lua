@@ -113,6 +113,55 @@ function UI.AttachTooltip(frame, title, body, anchor)
     end, "tooltip"))
 end
 
+-- Shows a font string's full text in a tooltip while the mouse is over
+-- `owner`, but only when the text is cut off (fontString:IsTruncated()).
+-- owner must already take the mouse (a Button, a row, or a frame with
+-- EnableMouse); this does not enable it, so it never steals clicks.
+-- Several font strings may share one owner: their texts are listed in order.
+-- If something else already put up a tooltip for the owner in its own
+-- OnEnter (an item tooltip on a row), that one is left alone.
+-- opts: { anchor (default "ANCHOR_RIGHT") }.
+function UI.TruncTooltip(fontString, owner, opts)
+    owner = owner or fontString:GetParent()
+    owner.esTruncList = owner.esTruncList or {}
+    owner.esTruncSet = owner.esTruncSet or {}
+    if opts and opts.anchor then owner.esTruncAnchor = opts.anchor end
+    -- Safe to call again for the same font string (e.g. from updateRow).
+    if not owner.esTruncSet[fontString] then
+        owner.esTruncSet[fontString] = true
+        table.insert(owner.esTruncList, fontString)
+    end
+    if owner.esTruncHooked then return end
+    owner.esTruncHooked = true
+    owner:HookScript("OnEnter", G(function(self)
+        if GameTooltip:IsShown() and GameTooltip:GetOwner() == self then return end
+        local shown = false
+        for _, fs in ipairs(self.esTruncList) do
+            if fs:IsShown() and fs:IsTruncated() then
+                local text = fs:GetText()
+                if text and text ~= "" then
+                    if not shown then
+                        GameTooltip:SetOwner(self, self.esTruncAnchor or "ANCHOR_RIGHT")
+                        GameTooltip:SetText(text, Theme.Color("text"))
+                        shown = true
+                    else
+                        local r, g, b = Theme.Color("text")
+                        GameTooltip:AddLine(text, r, g, b, true)
+                    end
+                end
+            end
+        end
+        if shown then
+            self.esTruncTip = true
+            GameTooltip:Show()
+        end
+    end, "trunc tooltip"))
+    owner:HookScript("OnLeave", G(function(self)
+        if self.esTruncTip and GameTooltip:GetOwner() == self then GameTooltip:Hide() end
+        self.esTruncTip = nil
+    end, "trunc tooltip"))
+end
+
 ---------------------------------------------------------------------------
 -- Text
 ---------------------------------------------------------------------------
@@ -1270,6 +1319,16 @@ function UI.ScrollList(parent, opts)
             row:SetPoint("TOPLEFT", self, "TOPLEFT", 0, -(i - 1) * self.esRowHeight)
             row:SetPoint("TOPRIGHT", self, "TOPRIGHT", barShown and -8 or 0, -(i - 1) * self.esRowHeight)
         end
+        -- Rows past the fold (left over from a taller list) keep the bar inset too.
+        for i = need + 1, #self.esRows do
+            local row = self.esRows[i]
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", self, "TOPLEFT", 0, -(i - 1) * self.esRowHeight)
+            row:SetPoint("TOPRIGHT", self, "TOPRIGHT", barShown and -8 or 0, -(i - 1) * self.esRowHeight)
+        end
+        self.esLastFit = math.ceil(self:GetHeight() / self.esRowHeight)
+        self.esLastVis = self:esVisibleRows()
+        self.esLastBar = barShown
         self:Refresh()
     end
 
@@ -1353,7 +1412,22 @@ function UI.ScrollList(parent, opts)
     script(f, "OnMouseWheel", function(self, delta)
         self:esSetOffset(self.offset - delta * (self.esOpts.wheelStep or 3))
     end, "list wheel")
-    script(f, "OnSizeChanged", function(self) self:esLayout() end, "list size")
+    -- Reflow when the height changes how many rows fit (or whether the bar
+    -- shows). Width changes need nothing: rows follow by their anchors.
+    -- Refresh (inside esLayout) clamps the offset, so it stays valid.
+    -- Skipping same-count sizes keeps a window drag-resize cheap.
+    -- Both counts matter: ceil decides how many rows exist, floor (as in
+    -- esVisibleRows) decides the offset clamp and the bar range.
+    script(f, "OnSizeChanged", function(self, _, height)
+        height = height or self:GetHeight()
+        local q = height / self.esRowHeight
+        local fit = math.ceil(q)
+        local vis = math.max(1, math.floor(q))
+        local bar = #self.esItems > vis
+        if fit == self.esLastFit and vis == self.esLastVis and bar == self.esLastBar then return end
+        self.esLastFit, self.esLastVis, self.esLastBar = fit, vis, bar
+        self:esLayout()
+    end, "list size")
     Theme.Register(f, function(self)
         Theme.Fill(self.esBar.esTrack, "sunk")
         local th = self.esBar:GetThumbTexture()
@@ -1368,51 +1442,153 @@ end
 ---------------------------------------------------------------------------
 
 -- Places regions in columns inside a container (a row or a header).
--- columns: { { key, label, width = number | "fill", justify = "LEFT" | "RIGHT" | "CENTER" }, ... }
+-- columns: { { key, label, width = number | "fill", minWidth,
+--              justify = "LEFT" | "RIGHT" | "CENTER" }, ... }
 -- At most one "fill" column; columns after it are anchored from the right.
+-- The fill column takes whatever width is left. minWidth:
+--   on the fill column: the narrowest it should get. When the container is
+--     too narrow, fixed columns that have their own minWidth shrink towards
+--     it (in proportion) to make room. Columns never overlap.
+--   on a fixed column: how far it may shrink (default: it never shrinks).
+-- A UI.HeaderRow built from the same columns table also keeps every column
+-- at least as wide as its header label, in the header and in the rows.
+-- Re-lays itself out when the container resizes, on theme changes and when
+-- a header label's text changes. Call it once per container.
 -- regions: { [key] = fontString or frame }. opts: { padLeft (10), padRight (10), gap (10) }.
-function UI.PlaceColumns(container, columns, regions, opts)
-    opts = opts or {}
+
+local placed = setmetatable({}, { __mode = "k" })     -- containers laid out here
+local headers = setmetatable({}, { __mode = "k" })    -- header rows (labels measured first)
+local labelWidth = setmetatable({}, { __mode = "k" }) -- column table -> header label width
+
+-- Works out every fixed column's width for the container's current width.
+local function columnWidths(container)
+    local columns, opts = container.esCols, container.esColOpts
     local padL, padR, gap = opts.padLeft or 10, opts.padRight or 10, opts.gap or 10
+    local widths, floors = {}, {}
     local fill
+    local used = padL + padR
     for i, col in ipairs(columns) do
-        if col.width == "fill" then fill = i break end
+        local lw = labelWidth[col] or 0
+        if col.width == "fill" then
+            fill = i
+        else
+            local w = math.max(col.width, lw)
+            widths[i] = w
+            floors[i] = math.max(math.min(col.minWidth or w, w), lw)
+            used = used + w
+        end
+        if i > 1 then used = used + gap end
     end
-    local function place(region, col, point, x)
+    if fill then
+        local fcol = columns[fill]
+        local want = math.max(fcol.minWidth or 0, labelWidth[fcol] or 0)
+        local deficit = want - ((container:GetWidth() or 0) - used)
+        if deficit > 0 then
+            local slack = 0
+            for i, w in pairs(widths) do slack = slack + (w - floors[i]) end
+            if slack > 0 then
+                local share = math.min(1, deficit / slack)
+                for i, w in pairs(widths) do
+                    local room = w - floors[i]
+                    widths[i] = w - math.min(room, math.ceil(room * share))
+                end
+            end
+        end
+    end
+    -- Width left for the fill column after the (possibly shrunk) fixed ones.
+    local fillW
+    if fill then
+        fillW = (container:GetWidth() or 0) - padL - padR - gap * math.max(0, #columns - 1)
+        for _, w in pairs(widths) do fillW = fillW - w end
+    end
+    return widths, fill, padL, padR, gap, fillW
+end
+
+-- Anchors the regions. Skips the work when no width changed (unless forced),
+-- so a drag-resize only costs a little arithmetic per row.
+local function placeColumns(container, force)
+    local columns, regions = container.esCols, container.esColRegions
+    local widths, fill, padL, padR, gap, fillW = columnWidths(container)
+    -- Too narrow for the fill column: give it one point and a 1px width
+    -- instead of two crossed anchors (a negative-width region).
+    local narrow = fill ~= nil and fillW < 1
+    local last = container.esColWidths
+    if not force and last and narrow == container.esColNarrow then
+        local same = true
+        for i, w in pairs(widths) do
+            if last[i] ~= w then same = false break end
+        end
+        if same then return end
+    end
+    container.esColWidths = widths
+    container.esColNarrow = narrow
+
+    local function place(region, col, w, point, x)
         region:ClearAllPoints()
         region:SetPoint(point, container, point, x, 0)
-        region:SetWidth(col.width)
+        region:SetWidth(w)
         if region.SetJustifyH then region:SetJustifyH(col.justify or "LEFT") end
     end
     local x = padL
     for i = 1, (fill and fill - 1 or #columns) do
         local col = columns[i]
         local region = regions[col.key]
-        if region then place(region, col, "LEFT", x) end
-        x = x + col.width + gap
+        if region then place(region, col, widths[i], "LEFT", x) end
+        x = x + widths[i] + gap
     end
     if fill then
         local rx = padR
         for i = #columns, fill + 1, -1 do
             local col = columns[i]
             local region = regions[col.key]
-            if region then place(region, col, "RIGHT", -rx) end
-            rx = rx + col.width + gap
+            if region then place(region, col, widths[i], "RIGHT", -rx) end
+            rx = rx + widths[i] + gap
         end
         local col = columns[fill]
         local region = regions[col.key]
         if region then
             region:ClearAllPoints()
             region:SetPoint("LEFT", container, "LEFT", x, 0)
-            region:SetPoint("RIGHT", container, "RIGHT", -rx, 0)
+            if narrow then
+                region:SetWidth(1)
+            else
+                region:SetPoint("RIGHT", container, "RIGHT", -rx, 0)
+            end
             if region.SetJustifyH then region:SetJustifyH(col.justify or "LEFT") end
         end
     end
 end
 
+-- Re-places every container that uses this columns table (all when nil).
+local function replaceAll(columns)
+    for c in pairs(placed) do
+        if columns == nil or c.esCols == columns then placeColumns(c, true) end
+    end
+end
+
+function UI.PlaceColumns(container, columns, regions, opts)
+    container.esCols = columns
+    container.esColRegions = regions
+    container.esColOpts = opts or {}
+    placeColumns(container, true)
+    if not placed[container] then
+        placed[container] = true
+        container:HookScript("OnSizeChanged", G(function(self) placeColumns(self) end, "columns size"))
+    end
+end
+
+-- A theme change can change font sizes: re-measure header labels, then re-place.
+ns.Listen("ThemeChanged", function()
+    for h in pairs(headers) do h:esMeasure() end
+    replaceAll(nil)
+end, "columns theme")
+
 -- A table header. Columns as for UI.PlaceColumns, plus sortable = true.
 -- onSort(key, ascending) when a sortable header is clicked.
 -- Methods: :SetSort(key, ascending) (no callback).
+-- Header labels never truncate: each column (here and in rows placed with
+-- the same columns table) is kept at least as wide as its label. Changing a
+-- label later (cell.esText:SetText) re-measures and re-places.
 function UI.HeaderRow(parent, columns, onSort, opts)
     local f = UI.Panel(parent, { bg = "sunk", border = false })
     f:SetHeight(26)
@@ -1420,6 +1596,29 @@ function UI.HeaderRow(parent, columns, onSort, opts)
     f.esLine:SetPoint("BOTTOMLEFT")
     f.esLine:SetPoint("BOTTOMRIGHT")
     f.esCells = {}
+
+    -- Measures each label, records its width for the columns, and moves the
+    -- sort arrow next to the text.
+    function f:esMeasure()
+        for _, col in ipairs(columns) do
+            local b = self.esCells[col.key]
+            if b then
+                local tw = b.esText:GetUnboundedStringWidth() or 0
+                b.esArrow:ClearAllPoints()
+                if col.justify == "RIGHT" then
+                    b.esArrow:SetPoint("RIGHT", b.esText, "RIGHT", -(tw + 6), 0)
+                else
+                    b.esArrow:SetPoint("LEFT", b.esText, "LEFT", tw + 6, 0)
+                end
+                if tw > 0 then
+                    labelWidth[col] = math.ceil(tw + 2 + (col.sortable and 13 or 0))
+                else
+                    labelWidth[col] = nil
+                end
+            end
+        end
+    end
+
     for _, col in ipairs(columns) do
         local b = CreateFrame("Button", nil, f)
         b:RegisterForClicks("AnyUp")
@@ -1429,11 +1628,6 @@ function UI.HeaderRow(parent, columns, onSort, opts)
         b.esText:SetJustifyH(col.justify or "LEFT")
         b.esArrow = UI.Glyph(b, "chevronDown", 7, 1.2)
         b.esArrow:Hide()
-        if col.justify == "RIGHT" then
-            b.esArrow:SetPoint("RIGHT", b.esText, "RIGHT", -(b.esText:GetUnboundedStringWidth() + 6), 0)
-        else
-            b.esArrow:SetPoint("LEFT", b.esText, "LEFT", b.esText:GetUnboundedStringWidth() + 6, 0)
-        end
         b.esKey = col.key
         if col.sortable and onSort then
             script(b, "OnClick", function(self)
@@ -1453,7 +1647,16 @@ function UI.HeaderRow(parent, columns, onSort, opts)
             b.esArrow:SetGlyphColor("highlight")
         end
     end
+    f:esMeasure()
+    headers[f] = true
     UI.PlaceColumns(f, columns, f.esCells, opts)
+    -- A page that renames a column (My auctions' tabs) re-measures here.
+    for _, b in pairs(f.esCells) do
+        hooksecurefunc(b.esText, "SetText", G(function()
+            f:esMeasure()
+            replaceAll(columns)
+        end, "header label"))
+    end
     return f
 end
 
@@ -1462,6 +1665,7 @@ end
 ---------------------------------------------------------------------------
 
 local popover
+local POPOVER_SCROLL_W = 10   -- the scroll cue's column on the right edge
 
 local function getPopover()
     if popover then return popover end
@@ -1483,11 +1687,83 @@ local function getPopover()
     p.esCatcher = catcher
     p.esRows = {}
     p.offset = 0
-    script(p, "OnMouseWheel", function(self, delta)
+
+    function p:esScrollBy(n)
         local maxOffset = math.max(0, #self.esItems - self.esVisible)
-        self.offset = math.max(0, math.min(maxOffset, self.offset - delta))
+        local offset = math.max(0, math.min(maxOffset, self.offset + n))
+        if offset == self.offset then return end
+        self.offset = offset
         self:esFill()
-    end, "popover wheel")
+    end
+    script(p, "OnMouseWheel", function(self, delta) self:esScrollBy(-delta) end, "popover wheel")
+
+    -- Scroll cue, shown only when there are more items than rows: a slim
+    -- track with a thumb in a column on the right edge, and a chevron at the
+    -- top / bottom of that column while more items lie in that direction.
+    -- Clicking the column above or below the thumb pages by one screen.
+    local col = CreateFrame("Button", nil, p)
+    col:RegisterForClicks("AnyUp")
+    col:SetPoint("TOPRIGHT", p, "TOPRIGHT", -1, -1)
+    col:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", -1, 1)
+    col:SetWidth(POPOVER_SCROLL_W)
+    col:SetFrameLevel(p:GetFrameLevel() + 5)
+    col:Hide()
+    col.esTrack = col:CreateTexture(nil, "ARTWORK")
+    col.esTrack:SetPoint("TOP", col, "TOP", 0, -12)
+    col.esTrack:SetPoint("BOTTOM", col, "BOTTOM", 0, 12)
+    col.esTrack:SetWidth(3)
+    col.esThumb = col:CreateTexture(nil, "OVERLAY")
+    col.esThumb:SetWidth(3)
+    col.esUp = UI.Glyph(col, "chevronUp", 7, 1.3)
+    col.esUp:SetPoint("TOP", col, "TOP", 0, -3)
+    col.esDown = UI.Glyph(col, "chevronDown", 7, 1.3)
+    col.esDown:SetPoint("BOTTOM", col, "BOTTOM", 0, 3)
+    Theme.Register(col.esTrack, function(tex) Theme.Fill(tex, "line") end)
+    Theme.Register(col.esThumb, function(tex)
+        Theme.Fill(tex, col.esHover and "highlight" or "border2")
+    end)
+    Theme.Register(col.esUp, function(g) g:SetGlyphColor("textDim") end)
+    Theme.Register(col.esDown, function(g) g:SetGlyphColor("textDim") end)
+    col:HookScript("OnEnter", G(function(self)
+        self.esHover = true
+        Theme.Fill(self.esThumb, "highlight")
+    end, "popover track enter"))
+    col:HookScript("OnLeave", G(function(self)
+        self.esHover = false
+        Theme.Fill(self.esThumb, "border2")
+    end, "popover track leave"))
+    script(col, "OnClick", function(self)
+        local top, bottom = self.esThumb:GetTop(), self.esThumb:GetBottom()
+        if not top or not bottom then return end
+        local _, cy = GetCursorPosition()
+        cy = cy / self:GetEffectiveScale()
+        if cy > top then
+            p:esScrollBy(-p.esVisible)
+        elseif cy < bottom then
+            p:esScrollBy(p.esVisible)
+        end
+    end, "popover track click")
+    p.esScroll = col
+
+    -- Sizes and places the thumb and chevrons for the current offset.
+    function p:esCue()
+        local total, vis = #self.esItems, self.esVisible
+        local c = self.esScroll
+        if total <= vis then
+            c:Hide()
+            return
+        end
+        c:Show()
+        local maxOffset = total - vis
+        local trackH = math.max(1, self:GetHeight() - 2 - 24)
+        local thumbH = math.min(trackH, math.max(12, math.floor(trackH * vis / total + 0.5)))
+        local y = (trackH - thumbH) * self.offset / maxOffset
+        c.esThumb:SetHeight(thumbH)
+        c.esThumb:ClearAllPoints()
+        c.esThumb:SetPoint("TOP", c.esTrack, "TOP", 0, -y)
+        c.esUp:SetShown(self.offset > 0)
+        c.esDown:SetShown(self.offset < maxOffset)
+    end
 
     function p:esRow(i)
         local row = self.esRows[i]
@@ -1528,12 +1804,14 @@ local function getPopover()
 
     function p:esFill()
         local h = T().rowHeight - 4
+        -- Rows stop short of the scroll cue's column when it shows.
+        local right = (#self.esItems > self.esVisible) and -(1 + POPOVER_SCROLL_W) or -1
         for i = 1, self.esVisible do
             local row = self:esRow(i)
             local item = self.esItems[self.offset + i]
             row:ClearAllPoints()
             row:SetPoint("TOPLEFT", self, "TOPLEFT", 1, -1 - (i - 1) * h)
-            row:SetPoint("TOPRIGHT", self, "TOPRIGHT", -1, -1 - (i - 1) * h)
+            row:SetPoint("TOPRIGHT", self, "TOPRIGHT", right, -1 - (i - 1) * h)
             row:SetHeight(h)
             row.esItem = item
             row.esTip = item and item.tooltip
@@ -1544,6 +1822,7 @@ local function getPopover()
             row:Show()
         end
         for i = self.esVisible + 1, #self.esRows do self.esRows[i]:Hide() end
+        self:esCue()
     end
 
     popover = p
@@ -1551,7 +1830,11 @@ local function getPopover()
 end
 
 -- Opens a menu under anchor. items: { { value, label, checked, disabled, tooltip }, ... }.
--- onPick(value, item). opts: { width, maxRows (default 14) }.
+-- onPick(value, item). opts: { width, maxRows }.
+-- Rows shown: as many as fit between the anchor and the screen edge (at
+-- least 6, at most maxRows, default 20). It opens below the anchor, or above
+-- it when the list doesn't fit below and there is more room above. A longer
+-- list scrolls (wheel, or click the track) and shows a scroll cue.
 -- Closes on a pick, a click outside, or when the anchor hides.
 function UI.OpenPopover(anchor, items, onPick, opts)
     opts = opts or {}
@@ -1559,17 +1842,40 @@ function UI.OpenPopover(anchor, items, onPick, opts)
     p.esItems = items or {}
     p.esOnPick = onPick
     p.offset = 0
-    p.esVisible = math.min(#p.esItems, opts.maxRows or 14)
+    local h = T().rowHeight - 4
+    local total = #p.esItems
+    local cap = opts.maxRows or 20
+
+    -- Room below / above the anchor in UIParent units (the anchor may sit in
+    -- a scaled window). 2 px gap to the anchor, 8 px margin to the screen edge.
+    local rowsBelow, rowsAbove = cap, 0
+    local ab, at = anchor:GetBottom(), anchor:GetTop()
+    if ab and at then
+        local k = anchor:GetEffectiveScale() / UIParent:GetEffectiveScale()
+        rowsBelow = math.floor((ab * k - 12) / h)
+        rowsAbove = math.floor((UIParent:GetHeight() - at * k - 12) / h)
+    end
+    local want = math.min(total, cap)
+    local flip = rowsBelow < want and rowsAbove > rowsBelow
+    local room = flip and rowsAbove or rowsBelow
+    local rows = math.min(cap, math.max(math.min(6, cap), room))
+    p.esVisible = math.min(total, rows)
+
     local widest = 0
     local measure = p:esRow(1).esText
     for _, item in ipairs(p.esItems) do
         measure:SetText(item.label or "")
         widest = math.max(widest, measure:GetUnboundedStringWidth())
     end
-    p:SetWidth(math.max(opts.width or anchor:GetWidth(), widest + 40))
-    p:SetHeight(math.max(1, p.esVisible) * (T().rowHeight - 4) + 2)
+    local cue = (total > p.esVisible) and POPOVER_SCROLL_W or 0
+    p:SetWidth(math.max(opts.width or anchor:GetWidth(), widest + 40 + cue))
+    p:SetHeight(math.max(1, p.esVisible) * h + 2)
     p:ClearAllPoints()
-    p:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -2)
+    if flip then
+        p:SetPoint("BOTTOMLEFT", anchor, "TOPLEFT", 0, 2)
+    else
+        p:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -2)
+    end
     p.esAnchor = anchor
     if not anchor.esPopoverHooked then
         anchor.esPopoverHooked = true

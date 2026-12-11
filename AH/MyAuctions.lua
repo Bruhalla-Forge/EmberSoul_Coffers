@@ -44,14 +44,19 @@ local ALERT_GAP = 30            -- seconds between two undercut chat lines
 local SAVE_END_TIME = false
 
 local ROW_HEIGHT = 34
+-- Fixed columns are sized to their content: Qty a stack count, the two
+-- price columns a g/s/c price (and their labels), Time left "In your bags",
+-- Status a pill plus the Cancel/Repost button (the wide "You are cheapest"
+-- pill never has a button). The item cell takes the rest, at least minWidth.
 local COLS = {
-    { key = "name", label = "Item", width = "fill" },
-    { key = "qty", label = "Qty", width = 46, justify = "RIGHT" },
-    { key = "mine", label = "Your price each", width = 118, justify = "RIGHT" },
-    { key = "other", label = "Cheapest now", width = 118, justify = "RIGHT" },
-    { key = "time", label = "Time left", width = 84, justify = "RIGHT" },
-    { key = "status", label = "Status", width = 196 },
+    { key = "name", label = "Item", width = "fill", minWidth = 150 },
+    { key = "qty", label = "Qty", width = 36, justify = "RIGHT" },
+    { key = "mine", label = "Your price each", width = 104, minWidth = 90, justify = "RIGHT" },
+    { key = "other", label = "Cheapest now", width = 104, minWidth = 86, justify = "RIGHT" },
+    { key = "time", label = "Time left", width = 76, justify = "RIGHT" },
+    { key = "status", label = "Status", width = 152 },
 }
+local COL_OPTS = { padLeft = 10, padRight = 10, gap = 8 }
 local COL4 = { active = "Cheapest now", sold = "You received", expired = "Cheapest now" }
 local COL5 = { active = "Time left", sold = "Sold at", expired = "Where" }
 
@@ -824,7 +829,7 @@ local function createRow(row)
     UI.PlaceColumns(row, COLS, {
         name = cells.name, qty = cells.qty, mine = cells.mine, other = cells.other,
         time = cells.time, status = cells.status,
-    })
+    }, COL_OPTS)
     row.esCells = cells
 end
 
@@ -942,11 +947,21 @@ local function buildPage(parent, page)
     ui.mail:SetPoint("TOPRIGHT", card, "TOPRIGHT", -12, -12)
     ui.mail:Hide()
 
-    ui.next = UI.Text(card, "small", "textDim", { wrap = false })
+    -- The "Next: ..." line wraps onto a second line in a narrow window (the
+    -- table below moves down with it); past two lines it shows "..." and
+    -- the full text on hover.
+    ui.next = UI.Text(card, "small", "textDim", { wrap = true, justifyV = "TOP" })
+    ui.next:SetMaxLines(2)
     ui.next:SetPoint("TOPLEFT", ui.tabs, "BOTTOMLEFT", 2, -8)
     ui.next:SetPoint("RIGHT", card, "RIGHT", -12, 0)
+    if UI.TruncTooltip then
+        local hover = CreateFrame("Frame", nil, card)
+        hover:SetAllPoints(ui.next)
+        hover:EnableMouse(true)
+        UI.TruncTooltip(ui.next, hover)
+    end
 
-    ui.header = UI.HeaderRow(card, COLS, nil)
+    ui.header = UI.HeaderRow(card, COLS, nil, COL_OPTS)
     ui.header:SetPoint("TOPLEFT", ui.next, "BOTTOMLEFT", -13, -8)
     ui.header:SetPoint("RIGHT", card, "RIGHT", -1, 0)
 
@@ -955,6 +970,7 @@ local function buildPage(parent, page)
     ui.footRight = UI.Text(card, "small", "textDim", { justify = "RIGHT",
         text = "Each cancel or repost is one press. The game keeps the deposit on a cancel." })
     ui.footRight:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -12, 9)
+    ui.footRight:SetPoint("BOTTOMLEFT", ui.footLeft, "BOTTOMRIGHT", 16, 0) -- never runs into the count
 
     ui.list = UI.ScrollList(card, {
         rowHeight = ROW_HEIGHT,

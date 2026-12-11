@@ -22,6 +22,7 @@ local Sell = ns.AH.Sell
 local floor, max, min = math.floor, math.max, math.min
 
 local DETAIL_W = 340      -- detail pane width (mockup 340)
+local DETAIL_MIN_W = 300  -- narrowest detail pane, in a small window
 local DRAWER_W = 520      -- rule drawer width
 local LIVE_FRESH = 15 * 60 -- a live search result counts for 15 minutes
 local SEARCH_GAP = 60     -- at most one search per item per minute
@@ -396,8 +397,22 @@ end
 local function updateTop()
     if not V then return end
     local c = S.counts
-    V.summary:SetText(Theme.Wrap(c.ready .. " ready", "text") .. " to post · " .. c.hold ..
-        " holding · " .. c.none .. " needs a price")
+    -- The first form that fits: one line; else a break after "to post"
+    -- (two lines fit the bar) when the second line fits; else a short form
+    -- for a narrow bar (the bar's tooltip still has the full text if cut).
+    local fs = V.summary
+    local ready = Theme.Wrap(c.ready .. " ready", "text") .. " to post"
+    local rest = c.hold .. " holding · " .. c.none .. " needs a price"
+    fs:SetText(ready .. " · " .. rest)
+    local w = fs:GetWidth() or 0
+    if w > 0 and fs:GetUnboundedStringWidth() > w then
+        if fs:GetUnboundedStringWidthForText(rest) <= w then
+            fs:SetText(ready .. "\n" .. rest)
+        else
+            fs:SetText(Theme.Wrap(c.ready .. " ready", "text") .. " · " .. c.hold .. " holding\n"
+                .. c.none .. " no price")
+        end
+    end
     if S.pending and S.warning then
         V.postNext:SetLabel("Confirm post")
         V.postNext:SetEnabled(true)
@@ -431,6 +446,24 @@ local function whyText(e)
     return s
 end
 
+-- Puts the price into the three boxes. An edit box given its text in the
+-- same frame it is shown can stay scrolled past its text, so "10" showed as
+-- "0" (Blizzard's own sell frames work around the same thing,
+-- Blizzard_AuctionHouseSellFrame.lua:398-402): put each cursor back at the
+-- start, now and once more next frame, unless the player is typing there.
+local function boxesToStart()
+    if not V then return end
+    for _, box in ipairs({ V.money.esGold, V.money.esSilver, V.money.esCopper }) do
+        if box and not box:HasFocus() then box:SetCursorPosition(0) end
+    end
+end
+
+local function showPrice(copper)
+    V.money:SetCopper(copper)
+    boxesToStart()
+    ns.After(0, boxesToStart, "sell price boxes")
+end
+
 -- fromInput: the price boxes are being typed in, so leave them alone.
 local function updateDetail(fromInput)
     if not V then return end
@@ -446,7 +479,7 @@ local function updateDetail(fromInput)
     V.whyText:SetText(whyText(e))
     V.why:SetHeight(V.whyText:GetStringHeight() + 16)
 
-    if not fromInput then V.money:SetCopper(e.price or 0) end
+    if not fromInput then showPrice(e.price or 0) end
     V.ruleDD:SetItems(ruleItems())
     V.ruleDD:SetValue(e.gi or 0)
 
@@ -483,7 +516,19 @@ local function updateDetail(fromInput)
     local confirming = S.pending and S.warning and true or false
     V.confirm:SetShown(confirming)
     V.note:SetShown(not confirming)
-    V.note:SetText("Every post is one click or key press. Blizzard does not allow addons to post on their own." .. keyHint())
+    -- In the narrow pane the key hint is left to the Post next tooltip, so
+    -- the note does not push the buttons up into the totals and form rows.
+    local narrow = (V.detailW or DETAIL_W) < DETAIL_W
+    V.note:SetText("Every post is one click or key press. Blizzard does not allow addons to post on their own."
+        .. (narrow and "" or keyHint()))
+    -- The confirm strip grows to its wrapped text; the buttons sit above
+    -- whichever of the note or the strip is showing.
+    if confirming then
+        V.confirm:SetHeight(max(42, floor(V.confirmText:GetStringHeight() + 13)))
+    end
+    local foot = confirming and V.confirm or V.note
+    V.skip:SetPoint("BOTTOMLEFT", foot, "TOPLEFT", 0, 10)
+    V.post:SetPoint("BOTTOMRIGHT", foot, "TOPRIGHT", 0, 10)
 end
 
 -- Rows, summary and detail. scrollTo: bring the selected row into view.
@@ -1109,13 +1154,17 @@ end
 -- The page
 ---------------------------------------------------------------------------
 
+-- Fixed columns are sized to their content: Have fits a stack count, Will
+-- post at a gold/silver/copper price, Status the widest pill ("Needs a
+-- price"). The item name takes everything else (at least minWidth).
 local COLS = {
     { key = "icon", label = "", width = 24 },
-    { key = "name", label = "Item in your bags", width = "fill" },
-    { key = "have", label = "Have", width = 50, justify = "RIGHT" },
-    { key = "price", label = "Will post at", width = 110, justify = "RIGHT" },
-    { key = "status", label = "Status", width = 96 },
+    { key = "name", label = "Item", width = "fill", minWidth = 110 },
+    { key = "have", label = "Have", width = 34, justify = "RIGHT" },
+    { key = "price", label = "Will post at", width = 90, minWidth = 82, justify = "RIGHT" },
+    { key = "status", label = "Status", width = 94 },
 }
+local COL_OPTS = { padLeft = 10, padRight = 6, gap = 8 }
 
 local function showRegions(row, kind)
     local item, head, empty = kind == "item", kind == "head", kind == "empty"
@@ -1142,8 +1191,9 @@ local function createRow(row)
     row.esPill = UI.Pill(row.esStatus, "", "neutral")
     row.esPill:SetPoint("LEFT", row.esStatus, "LEFT", 0, 0)
     UI.PlaceColumns(row, COLS, { icon = row.esIcon, name = row.esName, have = row.esHave,
-                                 price = row.esPrice, status = row.esStatus })
-    -- Group header cells
+                                 price = row.esPrice, status = row.esStatus }, COL_OPTS)
+    -- Group header cells. The rule line and the empty-group line wrap onto
+    -- a second line in a narrow window instead of cutting mid-word.
     row.esHeadBg = row:CreateTexture(nil, "BACKGROUND", nil, 0)
     row.esHeadBg:SetAllPoints()
     Theme.Register(row.esHeadBg, function(tex) Theme.Fill(tex, "sunk") end)
@@ -1154,13 +1204,22 @@ local function createRow(row)
         if item and item.kind == "head" then Sell.OpenEditor(item.gi) end
     end, { height = 22, role = "small" })
     row.esHeadBtn:SetPoint("RIGHT", row, "RIGHT", -10, 0)
-    row.esHeadRule = UI.Text(row, "small", "textDim")
+    row.esHeadRule = UI.Text(row, "small", "textDim", { wrap = true })
+    row.esHeadRule:SetMaxLines(2)
     row.esHeadRule:SetPoint("LEFT", row.esHeadName, "RIGHT", 10, 0)
     row.esHeadRule:SetPoint("RIGHT", row.esHeadBtn, "LEFT", -10, 0)
     -- Empty group line
-    row.esEmpty = UI.Text(row, "small", "textDim")
+    row.esEmpty = UI.Text(row, "small", "textDim", { wrap = true })
+    row.esEmpty:SetMaxLines(2)
     row.esEmpty:SetPoint("LEFT", row, "LEFT", 12, 0)
     row.esEmpty:SetPoint("RIGHT", row, "RIGHT", -12, 0)
+    -- Anything still cut off shows in full on hover (item rows keep the
+    -- item tooltip; these font strings are hidden on item rows).
+    if UI.TruncTooltip then
+        UI.TruncTooltip(row.esHeadName, row)
+        UI.TruncTooltip(row.esHeadRule, row)
+        UI.TruncTooltip(row.esEmpty, row)
+    end
 end
 
 local function updateRow(row, item)
@@ -1175,7 +1234,10 @@ local function updateRow(row, item)
         row.esPill:SetPill(st[1], st[2])
     elseif item.kind == "head" then
         row.esHeadName:SetText(item.name)
-        row.esHeadName:SetWidth(min(row.esHeadName:GetUnboundedStringWidth() + 2, 200))
+        -- The group name gets at most ~a third of the row; the rule line the rest.
+        local rw = row:GetWidth() or 0
+        local cap = rw > 0 and max(90, floor(rw * 0.35)) or 200
+        row.esHeadName:SetWidth(min(row.esHeadName:GetUnboundedStringWidth() + 2, min(cap, 200)))
         row.esHeadRule:SetText(Rules.Short(item.rule))
         row.esHeadBtn:SetLabel(item.gi and "Edit rule" or "New rule")
     else
@@ -1187,7 +1249,7 @@ local function build(parent, page)
     V = { root = parent }
     local t = Theme.Get()
 
-    -- Left: the item list
+    -- Left: the item list. It takes all the width beside the detail pane.
     local left = UI.Panel(parent, { bg = "panel", border = "line" })
     left:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
     left:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -(DETAIL_W + 14), 0)
@@ -1211,11 +1273,18 @@ local function build(parent, page)
     V.postNext:SetPoint("RIGHT", bar, "RIGHT", -10, 0)
     V.newRule = UI.Button(bar, "New rule", function() Sell.OpenEditor(nil) end)
     V.newRule:SetPoint("RIGHT", V.postNext, "LEFT", -8, 0)
-    V.summary = UI.Text(bar, "body", "text2")
+    V.summary = UI.Text(bar, "body", "text2", { wrap = true })
+    V.summary:SetMaxLines(2)
     V.summary:SetPoint("LEFT", bar, "LEFT", 12, 0)
     V.summary:SetPoint("RIGHT", V.newRule, "LEFT", -10, 0)
+    -- Re-pick one or two lines when the bar's width changes.
+    bar:HookScript("OnSizeChanged", ns.Guard(function() updateTop() end, "sell summary size"))
+    if UI.TruncTooltip then
+        bar:EnableMouse(true) -- for the cut-off summary's tooltip; the buttons sit above it
+        UI.TruncTooltip(V.summary, bar)
+    end
 
-    local header = UI.HeaderRow(left, COLS)
+    local header = UI.HeaderRow(left, COLS, nil, COL_OPTS)
     header:SetPoint("TOPLEFT", bar, "BOTTOMLEFT", 0, 0)
     header:SetPoint("TOPRIGHT", bar, "BOTTOMRIGHT", 0, 0)
 
@@ -1303,6 +1372,11 @@ local function build(parent, page)
         detailChanged(true)
     end })
     V.money:SetPoint("RIGHT", priceRow, "RIGHT", 0, 0)
+    -- Narrower text insets than UI.Input's 8px, so the 34-wide silver and
+    -- copper boxes hold two digits at the larger font sizes too.
+    for _, box in ipairs({ V.money.esGold, V.money.esSilver, V.money.esCopper }) do
+        if box then box:SetTextInsets(4, 4, 0, 0) end
+    end
 
     local ruleRow = formRow(priceRow, "Rule")
     V.ruleDD = UI.Dropdown(ruleRow, ruleItems(), function(value)
@@ -1337,10 +1411,10 @@ local function build(parent, page)
     V.dur:SetPoint("RIGHT", durRow, "RIGHT", 0, 0)
 
     -- Bottom, built upwards: note (or the confirm strip), buttons, totals.
+    -- No fixed height: the note grows to its lines when the pane is narrow.
     V.note = UI.Text(d, "small", "textDim", { wrap = true, justifyV = "TOP" })
     V.note:SetPoint("BOTTOMLEFT", d, "BOTTOMLEFT", 14, 12)
     V.note:SetPoint("BOTTOMRIGHT", d, "BOTTOMRIGHT", -14, 12)
-    V.note:SetHeight(42)
 
     V.confirm = UI.Panel(d, { bg = "raised", border = "warn" })
     V.confirm:SetPoint("BOTTOMLEFT", d, "BOTTOMLEFT", 14, 12)
@@ -1348,8 +1422,10 @@ local function build(parent, page)
     V.confirm:SetHeight(42)
     local ct = UI.Text(V.confirm, "small", "warn", { wrap = true,
         text = "The game asks you to confirm this post. Press Confirm post (or the Post next key) to list it, or Skip." })
+    -- Bound by width only, so updateDetail can size the strip to its lines.
     ct:SetPoint("TOPLEFT", V.confirm, "TOPLEFT", 10, -6)
-    ct:SetPoint("BOTTOMRIGHT", V.confirm, "BOTTOMRIGHT", -10, 6)
+    ct:SetPoint("TOPRIGHT", V.confirm, "TOPRIGHT", -10, -6)
+    V.confirmText = ct
     V.confirm:Hide()
 
     local inner = DETAIL_W - 28
@@ -1359,6 +1435,7 @@ local function build(parent, page)
     V.post = UI.Button(d, "Post", function() Sell.PostSelectedClick() end, { kind = "primary", height = 36,
         width = inner - 8 - floor((inner - 8) / 3) })
     V.post:SetPoint("BOTTOMRIGHT", V.note, "TOPRIGHT", 0, 10)
+    V.post:SetPoint("BOTTOMLEFT", V.skip, "BOTTOMRIGHT", 8, 0) -- takes the rest of the row
 
     local function totalLine(anchor, label, role, color)
         local f = CreateFrame("Frame", nil, d)
@@ -1382,6 +1459,27 @@ local function build(parent, page)
     tdiv:SetPoint("BOTTOMLEFT", totLine, "TOPLEFT", 0, 6)
     tdiv:SetPoint("RIGHT", d, "RIGHT", -14, 0)
 
+    -- Pane widths follow the page: the detail pane is 340 wide (the mockup)
+    -- and narrows to 300 in a small window so item names keep their room;
+    -- the list takes everything else. Skip keeps a third of the button row.
+    local function layoutPanes()
+        local pw = parent:GetWidth() or 0
+        if pw <= 0 then return end
+        local dw = max(DETAIL_MIN_W, min(DETAIL_W, floor(pw * 0.4)))
+        if dw ~= V.detailW then
+            V.detailW = dw
+            right:SetWidth(dw)
+            left:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -(dw + 14), 0)
+            V.skip:SetWidth(floor((dw - 28 - 8) / 3))
+            -- The "why" box is sized to its wrapped text: measure it again
+            -- once the new width has settled (boxes left alone).
+            ns.Debounce("sell detail width", 0.05, function()
+                if V and V.root:IsVisible() then updateDetail(true) end
+            end, "sell detail width")
+        end
+    end
+    parent:HookScript("OnSizeChanged", ns.Guard(layoutPanes, "sell panes size"))
+    layoutPanes()
 end
 
 local function onShow()

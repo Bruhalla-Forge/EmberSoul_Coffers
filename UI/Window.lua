@@ -12,7 +12,10 @@
 --     pages such as the Auction House),
 --   * a status bar along the bottom.
 -- Position is saved on drag stop (clamped to the screen); scale and
--- background opacity follow the theme. Open and close fade (and slide) with
+-- background opacity follow the theme. The window resizes from a grip in
+-- the bottom-right corner (MIN_W x MIN_H up to the screen); the size is
+-- saved in settings.window.w/h and "WindowResized" (width, height) fires
+-- when a resize ends and on show. Everything inside follows by anchors. Open and close fade (and slide) with
 -- the motion tokens; page switches fade the new page in.
 -- Embedded mode (Window.SetEmbedded) puts the window where the game's
 -- Auction House would open. Nothing switches it on yet: it waits for the
@@ -25,7 +28,9 @@ local Theme = ns.Theme
 local Data = ns.Data
 
 local FRAME_NAME = "EmberSoulCoffersFrame"
-local WIDTH, HEIGHT = 940, 600
+local MIN_W, MIN_H = 940, 600          -- smallest the window may get
+local DEFAULT_W, DEFAULT_H = 1200, 760 -- first-open size (clamped to the screen)
+local GRIP_SIZE = 14
 local EDGE_H, TITLE_H, STATUS_H, NAV_W = 2, 40, 24, 180
 local NAV_ITEM_H, NAV_GAP = 34, 4
 local GROUP_HEADER_H = 30
@@ -36,6 +41,9 @@ local EMBED_LEFT, EMBED_TOP = 16, -116
 -- Status segments with order >= RIGHT_ORDER sit on the right of the bar.
 local RIGHT_ORDER = 1000
 local STATUS_ORDER = { ah = 10, queue = 20, scan = 30, char = RIGHT_ORDER }
+local STATUS_PAD_L, STATUS_PAD_R = 14, 10 + GRIP_SIZE  -- the right pad clears the grip
+local STATUS_GAP, STATUS_DOT, STATUS_DOT_GAP = 18, 7, 6
+local STATUS_MIN_SEG = 60   -- a segment squeezed below this many pixels is hidden
 local MIDDOT = " \194\183 "
 
 local pages = {}          -- id -> { id, def, frame, built, esVisible }
@@ -62,6 +70,12 @@ if UI.GLYPHS and not UI.GLYPHS.sliders then
     UI.GLYPHS.sliders = {
         { -0.5, 0.22, 0.5, 0.22 }, { 0.2, 0.42, 0.2, 0.02 },
         { -0.5, -0.22, 0.5, -0.22 }, { -0.2, -0.02, -0.2, -0.42 },
+    }
+end
+-- The resize grip: three diagonal strokes in the lower-right corner.
+if UI.GLYPHS and not UI.GLYPHS.resizeGrip then
+    UI.GLYPHS.resizeGrip = {
+        { -0.5, -0.5, 0.5, 0.5 }, { -0.1, -0.5, 0.5, 0.1 }, { 0.3, -0.5, 0.5, -0.3 },
     }
 end
 
@@ -244,13 +258,70 @@ local function savePosition()
     end
 end
 
+-- Size limits in the window's own coordinates: at least MIN_W x MIN_H, at
+-- most the screen (UIParent's size, allowing for our scale). On a screen
+-- smaller than the minimum, the screen wins.
+local function sizeBounds()
+    local ratio = UIParent:GetEffectiveScale() / frame:GetEffectiveScale()
+    local maxW = math.floor((UIParent:GetWidth() or MIN_W) * ratio)
+    local maxH = math.floor((UIParent:GetHeight() or MIN_H) * ratio)
+    if maxW <= 0 then maxW = MIN_W end
+    if maxH <= 0 then maxH = MIN_H end
+    return math.min(MIN_W, maxW), math.min(MIN_H, maxH), maxW, maxH
+end
+
+local function clamp(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+-- Applies the saved size (or the default), clamped to the bounds. A saved
+-- size that no longer fits is shown clamped; the saved value is kept, so a
+-- smaller scale later gets it back.
+local function applySize()
+    if not frame then return end
+    local minW, minH, maxW, maxH = sizeBounds()
+    frame:SetResizeBounds(minW, minH, maxW, maxH)
+    local w = Data.Get("window")
+    local sw = (type(w) == "table" and tonumber(w.w)) or DEFAULT_W
+    local sh = (type(w) == "table" and tonumber(w.h)) or DEFAULT_H
+    frame:SetSize(clamp(math.floor(sw + 0.5), minW, maxW), clamp(math.floor(sh + 0.5), minH, maxH))
+end
+
+local function saveSize()
+    if not frame then return end
+    local w = Data.Get("window")
+    if type(w) == "table" then
+        w.w = math.floor(frame:GetWidth() + 0.5)
+        w.h = math.floor(frame:GetHeight() + 0.5)
+    end
+end
+
+local function fireResized()
+    if not frame then return end
+    ns.Fire("WindowResized", frame:GetWidth(), frame:GetHeight())
+end
+
+-- Puts the window back in the middle of the screen at the default size.
 function Window.ResetPosition()
     local w = Data.Get("window")
     if type(w) == "table" then
         w.point, w.x, w.y = "CENTER", 0, 0
+        w.w, w.h = DEFAULT_W, DEFAULT_H
+    end
+    if frame then
+        applySize()
+        fireResized()
     end
     if not embedded then applyPosition() end
 end
+
+-- /coffers reset now also resets the size (replaces Core's default entry).
+ns.RegisterSlash("reset", function()
+    Window.ResetPosition()
+    ns.Print("window position and size reset.")
+end, "put the window back in the middle of the screen at its default size")
 
 -- Takeover: "HIGH" while the AH is open, "MEDIUM" after.
 function Window.SetStrata(newStrata)
@@ -543,6 +614,25 @@ local function regionsFor(key)
     return r
 end
 
+-- The text width a segment gets in `room` pixels (dot included): its
+-- natural width, or less (ellipsis), or nil when under STATUS_MIN_SEG.
+local function fitStatus(r, room)
+    local textRoom = room - r.dotW
+    if textRoom >= r.textW then return r.textW end
+    if textRoom >= STATUS_MIN_SEG then return math.floor(textRoom) end
+    return nil
+end
+
+local function hideStatus(r)
+    r.dot:Hide()
+    r.fs:Hide()
+end
+
+-- Segments never overlap: right segments (order >= 1000) take their
+-- natural width from the right edge, then the left ones share what is left
+-- in order. A segment that does not fit is cut to one line with an
+-- ellipsis; one that would be narrower than STATUS_MIN_SEG is hidden.
+-- Hovering the bar shows every segment in full.
 local function layoutStatus()
     if not frame then return end
     local sb = frame.esStatusBar
@@ -550,64 +640,98 @@ local function layoutStatus()
     for _, s in pairs(status) do list[#list + 1] = { id = s.key, order = s.order, s = s } end
     table.sort(list, byOrder)
     for key, r in pairs(statusRegions) do
-        if not status[key] then
-            r.dot:Hide()
-            r.fs:Hide()
-        end
+        if not status[key] then hideStatus(r) end
     end
-    local leftPrev
+    local left, right = {}, {}
     for _, item in ipairs(list) do
         local s = item.s
-        if s.order < RIGHT_ORDER then
-            local r = regionsFor(s.key)
-            r.fs:SetText(s.text)
-            r.fs:ClearAllPoints()
-            r.dot:ClearAllPoints()
+        local r = regionsFor(s.key)
+        r.fs:SetText(s.text)
+        r.fs:ClearAllPoints()
+        r.dot:ClearAllPoints()
+        if s.color then
+            r.dot.esColor = s.color
+            r.dot:SetVertexColor(Theme.Color(s.color))
+        end
+        r.dotW = s.color and (STATUS_DOT + STATUS_DOT_GAP) or 0
+        r.textW = math.ceil(r.fs:GetUnboundedStringWidth() or 0) + 1
+        if s.order >= RIGHT_ORDER then
+            table.insert(right, 1, { s = s, r = r })   -- highest order first (rightmost)
+        else
+            left[#left + 1] = { s = s, r = r }
+        end
+    end
+    local barW = sb:GetWidth() or 0
+    if barW <= 0 then barW = frame:GetWidth() - 2 end
+    local room = barW - STATUS_PAD_L - STATUS_PAD_R
+
+    local prev
+    for _, e in ipairs(right) do
+        local r = e.r
+        local tw = fitStatus(r, room)
+        if tw then
+            r.fs:SetWidth(tw)
+            if prev then
+                r.fs:SetPoint("RIGHT", prev, "LEFT", -STATUS_GAP, 0)
+            else
+                r.fs:SetPoint("RIGHT", sb, "RIGHT", -STATUS_PAD_R, 0)
+            end
+            r.fs:Show()
+            prev = r.fs
+            if e.s.color then
+                r.dot:SetPoint("RIGHT", r.fs, "LEFT", -STATUS_DOT_GAP, 0)
+                r.dot:Show()
+                prev = r.dot
+            else
+                r.dot:Hide()
+            end
+            room = room - r.dotW - tw - STATUS_GAP
+        else
+            hideStatus(r)
+        end
+    end
+
+    prev = nil
+    for _, e in ipairs(left) do
+        local r = e.r
+        local tw = fitStatus(r, room)
+        if tw then
             local first = r.fs
-            if s.color then
-                r.dot.esColor = s.color
-                r.dot:SetVertexColor(Theme.Color(s.color))
+            r.fs:SetWidth(tw)
+            if e.s.color then
                 r.dot:Show()
                 first = r.dot
             else
                 r.dot:Hide()
             end
-            if leftPrev then
-                first:SetPoint("LEFT", leftPrev, "RIGHT", 18, 0)
+            if prev then
+                first:SetPoint("LEFT", prev, "RIGHT", STATUS_GAP, 0)
             else
-                first:SetPoint("LEFT", sb, "LEFT", 14, 0)
+                first:SetPoint("LEFT", sb, "LEFT", STATUS_PAD_L, 0)
             end
-            if s.color then r.fs:SetPoint("LEFT", r.dot, "RIGHT", 6, 0) end
+            if e.s.color then r.fs:SetPoint("LEFT", r.dot, "RIGHT", STATUS_DOT_GAP, 0) end
             r.fs:Show()
-            leftPrev = r.fs
+            prev = r.fs
+            room = room - r.dotW - tw - STATUS_GAP
+        else
+            hideStatus(r)
         end
     end
-    local rightPrev
-    for i = #list, 1, -1 do
-        local s = list[i].s
-        if s.order >= RIGHT_ORDER then
-            local r = regionsFor(s.key)
-            r.fs:SetText(s.text)
-            r.fs:ClearAllPoints()
-            r.dot:ClearAllPoints()
-            if rightPrev then
-                r.fs:SetPoint("RIGHT", rightPrev, "LEFT", -18, 0)
-            else
-                r.fs:SetPoint("RIGHT", sb, "RIGHT", -14, 0)
-            end
-            rightPrev = r.fs
-            if s.color then
-                r.dot.esColor = s.color
-                r.dot:SetVertexColor(Theme.Color(s.color))
-                r.dot:SetPoint("RIGHT", r.fs, "LEFT", -6, 0)
-                r.dot:Show()
-                rightPrev = r.dot
-            else
-                r.dot:Hide()
-            end
-            r.fs:Show()
-        end
+end
+
+-- Tooltip on the status bar: every segment's full text, left to right.
+local function statusTooltip(sb)
+    local list = {}
+    for _, s in pairs(status) do list[#list + 1] = { id = s.key, order = s.order, s = s } end
+    if #list == 0 then return end
+    table.sort(list, byOrder)
+    GameTooltip:SetOwner(sb, "ANCHOR_TOP")
+    GameTooltip:SetText("Status", Theme.Color("text"))
+    local r, g, b = Theme.Color("textDim")
+    for _, item in ipairs(list) do
+        GameTooltip:AddLine(item.s.text, r, g, b, true)
     end
+    GameTooltip:Show()
 end
 
 -- key: "ah", "queue", "scan", "char" or your own. text nil removes the
@@ -699,6 +823,7 @@ local function paintWindow(f, t)
     local scale = math.max(0.5, math.min(2, tonumber(t.scale) or 1))
     if math.abs(f:GetScale() - scale) > 0.001 then
         f:SetScale(scale)
+        applySize()   -- the screen holds a different size at another scale
         applyPosition()
     end
     UI.PaintBackdrop(f, "bg", t.bgAlpha, "border", nil)
@@ -714,11 +839,12 @@ local function build()
     if frame then return frame end
     local f = CreateFrame("Frame", FRAME_NAME, UIParent)
     f:Hide()
-    f:SetSize(WIDTH, HEIGHT)
+    f:SetSize(DEFAULT_W, DEFAULT_H)   -- applySize below sets the saved, clamped size
     f:SetFrameStrata(strata)
     f:SetToplevel(true)
     f:SetClampedToScreen(true)
     f:SetMovable(true)
+    f:SetResizable(true)
     f:EnableMouse(true)
     UI.Backdrop(f)
     frame = f
@@ -776,7 +902,59 @@ local function build()
     local sbRule = UI.Divider(sb, false, "line")
     sbRule:SetPoint("TOPLEFT")
     sbRule:SetPoint("TOPRIGHT")
+    sb:EnableMouse(true)
+    UI.Script(sb, "OnEnter", statusTooltip, "status tooltip")
+    UI.Script(sb, "OnLeave", function(self)
+        if GameTooltip:GetOwner() == self then GameTooltip:Hide() end
+    end, "status tooltip")
+    -- Cheap (a handful of strings), so it follows a live resize directly.
+    UI.Script(sb, "OnSizeChanged", function() layoutStatus() end, "status resize")
     f.esStatusBar = sb
+
+    -- Resize grip, bottom-right corner, above the status bar.
+    local grip = CreateFrame("Button", nil, f)
+    grip:SetSize(GRIP_SIZE, GRIP_SIZE)
+    grip:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -3, 3)
+    grip:SetFrameLevel(sb:GetFrameLevel() + 5)
+    grip:RegisterForClicks("AnyUp")
+    grip.esGlyph = UI.Glyph(grip, "resizeGrip", GRIP_SIZE - 4, 1)
+    grip.esGlyph:SetPoint("CENTER")
+    grip.esGlyph:SetGlyphColor("textDim")
+    Theme.Register(grip.esGlyph, function(g) g:SetGlyphColor(g.esColor, g.esAlpha) end)
+    UI.Script(grip, "OnEnter", function(self) self.esGlyph:SetGlyphColor("highlight") end, "grip enter")
+    UI.Script(grip, "OnLeave", function(self)
+        if not f.esSizing then self.esGlyph:SetGlyphColor("textDim") end
+    end, "grip leave")
+    -- After the scripts above: AttachTooltip hooks them, SetScript would not keep a hook.
+    UI.AttachTooltip(grip, "Drag to resize", nil, "ANCHOR_TOPLEFT")
+    UI.Script(grip, "OnMouseDown", function(self, button)
+        if button ~= "LeftButton" then return end
+        applySize()   -- fresh bounds in case the screen changed
+        f.esSizing = true
+        GameTooltip:Hide()
+        -- Pin the top-left corner while sizing so the grip tracks the cursor
+        -- (a CENTER anchor could grow both ways). Offsets are in our scale;
+        -- OnMouseUp/OnHide put the anchor back into our centre form.
+        local left, top = f:GetLeft(), f:GetTop()
+        local uTop = UIParent:GetTop()
+        if left and top and uTop then
+            local ratio = UIParent:GetEffectiveScale() / f:GetEffectiveScale()
+            f:ClearAllPoints()
+            f:SetPoint("TOPLEFT", UIParent, "TOPLEFT", left, top - uTop * ratio)
+        end
+        f:StartSizing("BOTTOMRIGHT")
+    end, "grip down")
+    UI.Script(grip, "OnMouseUp", function(self)
+        if not f.esSizing then return end
+        f.esSizing = false
+        f:StopMovingOrSizing()
+        saveSize()
+        savePosition()   -- sizing re-anchors the frame; keep our centre form
+        if embedded then applyPosition() end
+        if not self:IsMouseOver() then self.esGlyph:SetGlyphColor("textDim") end
+        fireResized()
+    end, "grip up")
+    f.esGrip = grip
 
     -- Nav.
     local nav = CreateFrame("Frame", nil, f)
@@ -823,11 +1001,22 @@ local function build()
     -- (UISpecialFrames hides us directly) and the fail-safe count too.
     UI.Script(f, "OnShow", function()
         closing = false
+        applySize()   -- the screen or UI scale may have changed while hidden
         local page = current and pages[current]
         if page and page.built then pageVisible(page) end
         ns.Fire("WindowShown")
+        fireResized()
     end, "window show")
     UI.Script(f, "OnHide", function()
+        if f.esSizing then
+            -- Closed mid-drag (Escape): finish the resize so it is kept.
+            f.esSizing = false
+            f:StopMovingOrSizing()
+            saveSize()
+            savePosition()
+            if embedded then applyPosition() end
+            f.esGrip.esGlyph:SetGlyphColor("textDim")
+        end
         closing = false
         local page = current and pages[current]
         if page then pageHidden(page) end
@@ -835,6 +1024,7 @@ local function build()
     end, "window hide")
 
     Theme.Register(f, paintWindow)
+    applySize()
     applyPosition()
     refreshNav()
     refreshTitleWidgets()
@@ -900,6 +1090,17 @@ ns.Listen("MarketChanged", updateMarket, "window market")
 ns.Listen("SetupDone", updateMarket, "window setup")
 -- Widths that depend on the font are measured after every repaint.
 ns.Listen("ThemeChanged", updateGold, "window theme")
+ns.Listen("ThemeChanged", layoutStatus, "window status theme")
+
+-- A new resolution or UI scale changes how big the window may be.
+local function screenChanged()
+    if not frame then return end
+    applySize()
+    if not embedded then applyPosition() end
+    if frame:IsShown() then fireResized() end
+end
+ns.On("DISPLAY_SIZE_CHANGED", screenChanged, "window display size")
+ns.On("UI_SCALE_CHANGED", screenChanged, "window ui scale")
 
 -- Embedded mode is not wired to AHOpened/AHClosed: moving the window off
 -- its saved spot during AH visits is not in the approved plan (owner to
@@ -923,6 +1124,9 @@ ns.Probe.Register("window", function(add)
     if frame then
         local p, _, rp, x, y = frame:GetPoint(1)
         add("anchor now: %s to %s %s, %s", tostring(p), tostring(rp), tostring(x), tostring(y))
+        local minW, minH, maxW, maxH = sizeBounds()
+        add("size %dx%d (saved %s x %s, bounds %dx%d to %dx%d)", math.floor(frame:GetWidth() + 0.5),
+            math.floor(frame:GetHeight() + 0.5), tostring(w and w.w), tostring(w and w.h), minW, minH, maxW, maxH)
         add("scale %.2f (look %s), background alpha %s", frame:GetScale(), tostring(T().scale), tostring(T().bgAlpha))
         add("emblem file in title bar: %s (T15)", tostring(frame.esEmblemFile and frame.esEmblemFile:match("[^\\]+$")))
     end
