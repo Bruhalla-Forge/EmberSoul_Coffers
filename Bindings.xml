@@ -1,0 +1,13 @@
+<Bindings>
+	<!-- EmberSoul Coffers key bindings (GPL-3.0, see Core.lua).
+	     Each binding clicks one of our named buttons, so a key press is one
+	     click: one action per press. The names shown in the Key Bindings list
+	     are set in Core.lua (BINDING_HEADER_EMBERSOULCOFFERS and the
+	     BINDING_NAME_CLICK ... strings). This file loads by name from the
+	     addon folder; no .toc line. UNVERIFIED (T10): auto-load on 16001 and
+	     whether a key press counts as a click for restricted AH calls. -->
+	<Binding name="CLICK EmberSoulCoffersToggleButton:LeftButton" category="BINDING_HEADER_EMBERSOULCOFFERS"/>
+	<Binding name="CLICK EmberSoulCoffersPostNextButton:LeftButton" category="BINDING_HEADER_EMBERSOULCOFFERS"/>
+	<Binding name="CLICK EmberSoulCoffersCancelNextButton:LeftButton" category="BINDING_HEADER_EMBERSOULCOFFERS"/>
+	<Binding name="CLICK EmberSoulCoffersRepostNextButton:LeftButton" category="BINDING_HEADER_EMBERSOULCOFFERS"/>
+</Bindings>

@@ -1,0 +1,29 @@
+## Interface: 16001
+## Title: EmberSoul Coffers
+## Notes: All-in-one gold addon: the Auction House in one window, prices in tooltips, sell rules and full scans.
+## Author: ExGadris
+## Version: 0.1.0
+## IconTexture: Interface\AddOns\EmberSoul_Coffers\Media\logo.png
+## SavedVariables: EmberSoulCoffersDB
+## OptionalDeps: DaylightUI, DaylightUI_AuctionHouse
+## AddonCompartmentFunc: EmberSoulCoffers_OnCompartmentClick
+## AddonCompartmentFuncOnEnter: EmberSoulCoffers_OnCompartmentEnter
+## AddonCompartmentFuncOnLeave: EmberSoulCoffers_OnCompartmentLeave
+
+Core.lua
+Data.lua
+Theme.lua
+Inventory.lua
+Prices.lua
+Scan.lua
+UI\Widgets.lua
+UI\Charts.lua
+UI\Window.lua
+Tooltip.lua
+AH\Takeover.lua
+AH\Browse.lua
+AH\Rules.lua
+AH\Sell.lua
+AH\MyAuctions.lua
+Setup\Welcome.lua
+Setup\Settings.lua
