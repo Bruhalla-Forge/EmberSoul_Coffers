@@ -31,11 +31,15 @@ Data.KEEP_WEEKS = 104    -- weekly points kept this long
 Data.EXPIRE_DAYS = 180   -- items unseen this long are dropped (unless kept)
 
 ---------------------------------------------------------------------------
--- Defaults (plan section 5). Chunk 1 creates only what chunk 1 uses. Keys
--- reserved for later chunks are documented here but not created:
---   vendor = { [itemID] = buyPriceCopper }                          (chunk 2)
---   shopping = { items = { [itemID] = qty }, queue = { ... } }      (chunk 2)
---   chars[charKey].ledger, .mailWaiting, .prof                       (chunks 2-3)
+-- Defaults (plan section 5). Each chunk creates only what it uses.
+-- Chunk 2 (professions) adds:
+--   settings.craft = { filters, make, compact }     page filters, compact window spot
+--   vendor = { [itemID] = copperEach }              merchant buy prices seen
+--   shopping = { items = { [itemID] = qty },        added by hand
+--                queue = { { recipeID, charKey, count }, ... } }   the craft queue (named fields)
+--   chars[charKey].prof = { [skillLineID] = {...} } recipe cache, made on demand by Craft/Recipes.lua
+-- All additive: Data.Fill creates them on old saved tables, so no migration.
+-- Reserved for chunk 3, not created yet: chars[charKey].money, .ledger, .mailWaiting.
 ---------------------------------------------------------------------------
 
 local LOOK_DEFAULTS = {
@@ -64,6 +68,14 @@ local DEFAULTS = {
         ahCutPct = 5,
         ahCutMeasured = false,
         window = { point = "CENTER", x = 0, y = 0, page = "overview", w = 1200, h = 760 },
+        craft = {
+            -- Recipes page and compact window chips: Can make, Skill-ups, Profitable, Favourites.
+            filters = { can = false, skillUp = false, profit = false, fav = false },
+            -- What to make chips: Profitable only, I can craft now, Sells at least 10 a day.
+            make = { profit = false, now = false, busy = false },
+            -- The compact profession window's spot once moved: { point, x, y }.
+            compact = {},
+        },
     },
     looks = { Default = LOOK_DEFAULTS },
     lookByChar = {},
@@ -72,6 +84,8 @@ local DEFAULTS = {
     costBasis = {},
     rules = {},
     ruleGroups = {},
+    vendor = {},
+    shopping = { items = {}, queue = {} },
 }
 Data.DEFAULTS = DEFAULTS
 

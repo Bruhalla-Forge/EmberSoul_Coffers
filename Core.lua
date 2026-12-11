@@ -36,7 +36,7 @@ ns.deadReason = nil
 -- Module tables are made here, so any file can keep a local reference at load
 -- time. Files add fields to these tables; never replace them.
 for _, name in ipairs({ "Data", "Theme", "Inv", "Prices", "Scan", "UI", "Charts", "Window",
-                        "Tooltip", "AH", "Welcome", "Options", "Probe" }) do
+                        "Tooltip", "AH", "Welcome", "Options", "Probe", "Craft", "Shopping" }) do
     ns[name] = ns[name] or {}
 end
 
@@ -468,9 +468,20 @@ function ns.OpenPage(pageID)
     end
 end
 
+-- The gear, the compartment's right-click and /coffers settings. A UI addon
+-- that hosts our settings panel may set an opener (API Settings.SetOpener);
+-- otherwise our window opens on its Settings page (works in combat: our
+-- window is not protected).
 function ns.OpenSettings()
     if ns.dead then return ns.DeadNotice() end
-    if ns.Options.Open then ns.Options.Open() end
+    local opener = ns.Options.opener
+    if opener then
+        -- Another addon's function: its error must not turn us off.
+        local ok, err = pcall(opener)
+        if ok then return end
+        ns.Print("another addon's settings opener failed (%s); opening ours.", tostring(err))
+    end
+    ns.OpenPage("settings")
 end
 
 ---------------------------------------------------------------------------
@@ -598,6 +609,7 @@ ns.RegisterSlash("probe", function(rest)
     Probe.Run(rest)
 end, "print test dumps to paste back; 'probe fail' forces a test error")
 ns.RegisterSlash("ah", function() ns.OpenPage("browse") end, "open the Auction House pages")
+ns.RegisterSlash("settings", function() ns.OpenSettings() end, "open the settings")
 ns.RegisterSlash("look", function()
     if ns.Welcome.Open then ns.Welcome.Open(1) end
 end, "choose the colour scheme")
@@ -618,6 +630,7 @@ _G["BINDING_NAME_CLICK EmberSoulCoffersToggleButton:LeftButton"] = "Open or clos
 _G["BINDING_NAME_CLICK EmberSoulCoffersPostNextButton:LeftButton"] = "Post next"
 _G["BINDING_NAME_CLICK EmberSoulCoffersCancelNextButton:LeftButton"] = "Cancel next undercut"
 _G["BINDING_NAME_CLICK EmberSoulCoffersRepostNextButton:LeftButton"] = "Repost next expired"
+_G["BINDING_NAME_CLICK EmberSoulCoffersCraftNextButton:LeftButton"] = "Craft next"
 
 ---------------------------------------------------------------------------
 -- AddOns menu (compartment) entry. The client calls these by global name
@@ -669,9 +682,26 @@ end
 --        "PricesUpdated" (marketKey) new prices were stored
 --        "Disabled" (reason)        the fail-safe turned us off this session
 --   EmberSoulCoffersAPI.UnregisterCallback(signal, fn)
+--
+--   Settings, for a UI addon that wants our settings inside its own frames:
+--   EmberSoulCoffersAPI.Settings.BuildInto(parent) -> frame, or nil
+--        Builds our settings panel into `parent` (a plain, unprotected frame
+--        of yours) and returns it; it fills the parent, scrolls when it does
+--        not fit, switches between one and two columns by width, and stays
+--        in step with the saved settings. Calling again with the same parent
+--        returns the same frame. Show and hide it with the parent.
+--   EmberSoulCoffersAPI.Settings.SetOpener(fn or nil)
+--        While set, our Settings button, the AddOns-menu right-click and
+--        /coffers settings call fn() instead of opening our window's
+--        Settings page. nil gives them back. -> true, or false for bad input.
+--   EmberSoulCoffersAPI.Settings.HideBlizzardEntry(hide)
+--        true: our entry in the game's Options > AddOns list is not added.
+--        Call it before PLAYER_LOGIN (at your file load or ADDON_LOADED);
+--        once the entry is added it stays until /reload. Nothing is saved:
+--        call it every session. -> true if it applies this session.
 ---------------------------------------------------------------------------
 
-local API = { version = 1, Theme = {}, Prices = {} }
+local API = { version = 1, Theme = {}, Prices = {}, Settings = {} }
 
 function API.Theme.Get()
     if ns.dead or not ns.Theme.GetCopy then return nil end
@@ -698,6 +728,27 @@ function API.Prices.GetUsual(item)
     itemID = tonumber(itemID)
     if not itemID then return nil end
     return ns.Call(ns.Prices.GetUsual, "API Prices.GetUsual", itemID)
+end
+
+function API.Settings.BuildInto(parent)
+    if ns.dead or not ns.Options.BuildInto then return nil end
+    -- Only a real frame: a texture or font string would make CreateFrame
+    -- error, and that error would turn the whole addon off.
+    if type(parent) ~= "table" or type(parent.IsObjectType) ~= "function" then return nil end
+    local okType, isFrame = pcall(parent.IsObjectType, parent, "Frame")
+    if not (okType and isFrame) then return nil end
+    return ns.Call(ns.Options.BuildInto, "API Settings.BuildInto", parent)
+end
+
+function API.Settings.SetOpener(fn)
+    if fn ~= nil and type(fn) ~= "function" then return false end
+    ns.Options.opener = fn
+    return true
+end
+
+function API.Settings.HideBlizzardEntry(hide)
+    if ns.dead or not ns.Options.SetBlizzardEntryHidden then return false end
+    return ns.Call(ns.Options.SetBlizzardEntryHidden, "API Settings.HideBlizzardEntry", hide and true or false)
 end
 
 function API.RegisterCallback(signal, fn)

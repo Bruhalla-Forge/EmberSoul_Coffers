@@ -2,9 +2,9 @@
 
 # EmberSoul Coffers
 
-An all-in-one gold addon for **WoW: Forever** (client 1.60.1, Interface 16001). It puts the Auction House in one themed window, adds prices to item tooltips, and helps you sell with simple rules.
+An all-in-one gold addon for **WoW: Forever** (client 1.60.1, Interface 16001). It puts the Auction House in one themed window, adds prices to item tooltips, helps you sell with simple rules, and shows what your professions can make at a profit.
 
-**Status: in development.** This is the first part of the addon: setup, the theme and window, prices, full scans, tooltips and the whole Auction House. Professions, the gold ledger, the mailbox helper, insights and the appearance page come in later updates.
+**Status: in development.** This covers the first two parts of the addon: setup, the theme and window, settings, prices, full scans, tooltips and the whole Auction House, then professions and crafting (recipes across your characters, what to make, a craft queue with Craft next, our profession window and a shopping list). The gold ledger, the mailbox helper, insights and the appearance page come in later updates.
 
 It runs on its own, and it can be restyled by a UI addon through its public theme API (see **For UI authors** below).
 
@@ -12,12 +12,13 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 
 ### Setup in three steps
 - A Welcome window on first login: pick a colour scheme (EmberSoul, your class colour, or your own two colours) and watch the window recolour as you choose. Use it on all your characters or just this one.
-- Choose who runs the Auction House window: EmberSoul Coffers, the game's own window, or Daylight UI's Auction House module if you use it.
+- Choose who runs the Auction House window: EmberSoul Coffers, the game's own window, or Daylight UI's Auction House module if you use it. If Daylight UI's profession window is on, the same step asks who runs the profession window.
 - Confirm your market (region and realm type), so prices from different markets never mix. Nothing is recorded until setup is done.
 
 ### One window
 - A movable window with a left navigation, a status bar, your gold, and the current market. It remembers its position and last page, closes with Escape, and fades in and out (motion can be turned down or off).
 - Open it with `/coffers`, the AddOns menu on the minimap, or a key binding.
+- **Settings** has its own page in the window (the gear in the title bar, right-click on the AddOns-menu entry, or `/coffers settings`): who runs the Auction House and profession windows, tooltip lines, alerts, colour scheme, fonts, window scale, motion and corners (Sharp, Soft or Round). Changes apply as you make them. The game's Options > AddOns list keeps a short entry with an **Open settings** button.
 
 ### Prices
 - Prices are captured from every search, browse and full scan, whichever window you use.
@@ -27,6 +28,7 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 
 ### Tooltips
 - Item tooltips show the usual price, the lowest price now, ~sells per day, how many you own (bags, bank and your other characters on the same market) and how old the price is. Hold Shift for stack prices.
+- With professions saved, reagents also show **Used in: N of your recipes**.
 - Each line can be turned off in Settings. No lines are added in combat.
 
 ### Auction House: Browse and buy
@@ -48,9 +50,37 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 - **Cancel next undercut** shows the cost first; a paid cancel needs a second press.
 - **Repost next expired** puts expired items from your bags back up at your last price, one per press.
 
+### Professions: Recipes
+- Every character's recipes and skill levels are saved each time it opens a profession, so you can browse an alt's recipes from any character (read-only).
+- A Recipes page with profession tabs and skill bars, categories, search, and Can make / Skill-ups / Profitable / Favourites filters. Difficulty colours match the game's, and cooldowns count down.
+- The detail pane shows each reagent (what you have and need), the reagent cost, what it sells for after the Auction House cut, and the profit per craft.
+- **Create**, **Create all** and **Add to queue** with a count. With the profession closed, **Open <profession>** opens it.
+- Enchants: **Put it on** your equipped item or an item from your bags. The game's own replace-enchant question still appears.
+
+### Professions: What to make
+- A profit table for the chosen crafter and profession: cost, sells for, profit each, margin and ~sold a day, sorted by profit times sales.
+- Reagents are priced at the cheapest of the auction house, a vendor (prices are remembered when you visit one), or crafting it yourself.
+- Missing reagents are counted across your bags, banks and alts, with **Add to shopping list** and **Buy missing**.
+
+### Professions: our profession window
+- Opening a profession shows a compact EmberSoul window in place of the game's, with the same list, detail and the queue bar. **Full window** moves it into the main window.
+- One button switches back to the game's own profession window; switch again in Settings. Daylight UI's profession window is respected if it is on.
+
+### Craft queue and Craft next
+- Queue recipes across professions and characters. **Craft next** crafts the next item for this character with one press or a bound key, opens the right profession first if needed, and takes items off the queue as they are made.
+- It never crafts by itself: after a run ends, the next item waits for your next press.
+
+### Shopping list
+- Everything the queue still needs, plus items you add by hand, with what you have and what it costs.
+- At the auctioneer, the Browse page shows the list: **Search them all** looks every item up, and **Buy next** buys one listing per press with the usual price checks.
+
+### Selling what you craft
+- The **Crafter's margin** sell rule is available: its floor is your crafting cost plus a percentage.
+- Items you craft are added to your cost of goods at their reagent cost.
+
 ### Safe by design
-- Every buy, bid, post and cancel happens on your own button press or key press, one action per press.
-- The game's Auction House window keeps working whatever happens. If the addon hits an error, it hands the game's window back, turns itself off for the session and prints one line in chat.
+- Every buy, bid, post, cancel and craft happens on your own button press or key press, one action per press. Crafting buttons wait until combat ends.
+- The game's Auction House and profession windows keep working whatever happens. If the addon hits an error, it hands the game's windows back, turns itself off for the session and prints one line in chat.
 - It never reads combat data to make decisions and never touches protected frames in combat.
 
 ## Installing
@@ -68,12 +98,14 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 |---|---|
 | `/coffers help` | Lists the commands |
 | `/coffers ah` | Opens the Auction House pages |
-| `/coffers look` | Opens the Welcome window again to change your colour scheme, AH window and market |
+| `/coffers craft` | Opens the crafting pages (What to make and Recipes) |
+| `/coffers settings` | Opens the settings |
+| `/coffers look` | Opens the Welcome window again to change your colour scheme, AH window (and profession window, if Daylight UI's is on) and market |
 | `/coffers reset` | Puts the window back in the middle of the screen |
-| `/coffers probe [section]` | Prints test information to paste into a bug report. Sections: core, data, theme, inventory, prices, scan, window, tooltip, ah, browse, rules, sell, auctions, welcome, options |
+| `/coffers probe [section]` | Prints test information to paste into a bug report. Sections: core, data, theme, inventory, prices, scan, window, tooltip, ah, browse, shopping, rules, sell, auctions, recipes, prof, craft, craftui, compact, welcome, options |
 | `/coffers probe fail` | Forces a test error, to check the addon turns itself off cleanly |
 
-Key bindings (Game Menu > Options > Keybindings > EmberSoul Coffers): Open or close the window, Post next, Cancel next undercut, Repost next expired.
+Key bindings (Game Menu > Options > Keybindings > EmberSoul Coffers): Open or close the window, Post next, Cancel next undercut, Repost next expired, Craft next.
 
 ## For UI authors: the theme API
 
@@ -163,6 +195,33 @@ EmberSoulCoffersAPI.RegisterCallback("Disabled", function(_, reason)
 end)
 ```
 
+### Hosting our settings in your UI
+
+The settings live on a Settings page in the EmberSoul Coffers window. A UI addon with its own options window can show the same settings panel there instead.
+
+| Call | What it does |
+|---|---|
+| `EmberSoulCoffersAPI.Settings.BuildInto(parent)` | Builds the settings panel into `parent` (a plain frame of yours, not a protected one) and returns it, or `nil` if the addon is off. The panel fills the parent, uses two columns when there is room and one when there isn't, scrolls when it doesn't fit, and stays in step with the saved settings. Calling it again with the same parent returns the same panel |
+| `EmberSoulCoffersAPI.Settings.SetOpener(fn)` | While set, our Settings button, right-clicking our AddOns-menu entry and `/coffers settings` call `fn()` instead of opening our window. Pass `nil` to give them back |
+| `EmberSoulCoffersAPI.Settings.HideBlizzardEntry(true)` | Leaves our entry out of the game's Options > AddOns list. Call it before `PLAYER_LOGIN` (at your file load or `ADDON_LOADED`): once the entry is added it stays until `/reload`. Nothing is saved, so call it every session. Returns `true` if it applies this session |
+
+If your opener fails, EmberSoul Coffers prints one line and opens its own window instead. Changes made in a hosted panel save at once, exactly as in our window.
+
+```lua
+-- In your options window's code. List EmberSoul_Coffers in ## OptionalDeps.
+local api = EmberSoulCoffersAPI
+if api and api.Settings then
+    api.Settings.HideBlizzardEntry(true)
+    local page = CreateFrame("Frame", nil, MyOptionsWindow)
+    page:SetAllPoints(MyOptionsWindow.Content)
+    api.Settings.BuildInto(page)
+    api.Settings.SetOpener(function()
+        MyOptionsWindow:Show()
+        MyOptionsWindow:SelectPage(page)
+    end)
+end
+```
+
 ## Files
 
 | File | What it does |
@@ -173,19 +232,26 @@ end)
 | `Data.lua` | Saved settings, defaults, migrations, market and character keys, pruning |
 | `Theme.lua` | The EmberSoul colours, the three colour schemes, font and motion tokens, theme overrides |
 | `Inventory.lua` | Bag and bank counts for every character |
-| `Prices.lua` | Price capture, usual price, ~sells per day, price history, cost of what you bought |
+| `Prices.lua` | Price capture, usual price, ~sells per day, price history, cost of what you bought or crafted |
 | `Scan.lua` | Full scan and the paced search queue |
-| `Tooltip.lua` | Price lines on item tooltips |
+| `Tooltip.lua` | Price lines and the "Used in" line on item tooltips |
 | `UI/Widgets.lua` | Buttons, inputs, lists and other building blocks |
 | `UI/Charts.lua` | Line and bar charts |
 | `UI/Window.lua` | The main window: title bar, navigation, pages and status bar |
 | `AH/Takeover.lua` | Who runs the Auction House window, and the scan bar beside the game's window |
-| `AH/Browse.lua` | Browse and buy |
-| `AH/Rules.lua` | Sell rules: the price engine and the plain-words text |
+| `AH/Browse.lua` | Browse and buy, and the shopping list panel |
+| `AH/Shopping.lua` | The shopping list: what the queue needs plus what you added, its popover, sidebar card, Search them all and Buy next |
+| `AH/Rules.lua` | Sell rules: the price engine and the plain-words text, including Crafter's margin |
 | `AH/Sell.lua` | The Sell page and Post next |
 | `AH/MyAuctions.lua` | My auctions: undercuts, cancel and repost |
-| `Setup/Welcome.lua` | The Welcome window |
-| `Setup/Settings.lua` | The settings page in the game's Options window |
+| `Craft/Recipes.lua` | Recipe cache (skill bars and recipes per character), vendor prices, crafting cost and profit, crafted output to cost of goods, the "Used in" tooltip line |
+| `Craft/Takeover.lua` | Who runs the profession window, parking the game's window, and the "Open <profession>" buttons |
+| `Craft/Queue.lua` | The craft queue, Create / Create all, Craft next (button and key), enchant targets and run tracking |
+| `Craft/WhatToMake.lua` | The What to make page and the Crafter card |
+| `Craft/RecipesPage.lua` | The Recipes page, the Crafting nav group and the Recipes of card |
+| `Craft/ProfessionWindow.lua` | The compact profession window |
+| `Setup/Welcome.lua` | The Welcome window (including the profession window question when Daylight UI's is on) |
+| `Setup/Settings.lua` | The settings panel (the window's Settings page, or another UI's frame) and the entry in the game's Options window |
 | `Media/` | The emblem and logo, and the Cinzel and Inter fonts with their licences |
 | `LICENSE` | GPL-3.0 |
 

@@ -2333,9 +2333,11 @@ local function getPopover()
         script(row, "OnClick", function(r)
             local item = r.esItem
             if not item or item.disabled then return end
-            local pick = p.esOnPick
+            local pick, onClose = p.esOnPick, p.esOnClose
+            p.esOnClose = nil   -- runs after the pick, not before it
             UI.ClosePopover()
             if pick then pick(item.value, item) end
+            if onClose then onClose(true) end
         end, "popover pick")
         self.esRows[i] = row
         return row
@@ -2369,7 +2371,10 @@ local function getPopover()
 end
 
 -- Opens a menu under anchor. items: { { value, label, checked, disabled, tooltip }, ... }.
--- onPick(value, item). opts: { width, maxRows }.
+-- onPick(value, item). opts: { width, maxRows, onClose }.
+-- opts.onClose(picked) runs once whenever this menu closes: after onPick
+-- (picked = true), or on a click outside, the anchor hiding or another menu
+-- opening (picked = false).
 -- Rows shown: as many as fit between the anchor and the screen edge (at
 -- least 6, at most maxRows, default 20). It opens below the anchor, or above
 -- it when the list doesn't fit below and there is more room above. A longer
@@ -2378,8 +2383,10 @@ end
 function UI.OpenPopover(anchor, items, onPick, opts)
     opts = opts or {}
     local p = getPopover()
+    if p:IsShown() and p.esOnClose then UI.ClosePopover() end   -- the old menu's onClose
     p.esItems = items or {}
     p.esOnPick = onPick
+    p.esOnClose = type(opts.onClose) == "function" and opts.onClose or nil
     p.offset = 0
     local h = T().rowHeight - 4
     local total = #p.esItems
@@ -2429,9 +2436,12 @@ end
 
 function UI.ClosePopover()
     if not popover then return end
+    local onClose = popover.esOnClose
+    popover.esOnClose = nil
     popover:Hide()
     popover.esCatcher:Hide()
     popover.esAnchor = nil
+    if onClose then ns.Call(onClose, "popover close", false) end
 end
 
 function UI.IsPopoverOpenFor(anchor)

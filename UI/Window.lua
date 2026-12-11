@@ -7,7 +7,8 @@
 --     widgets from other modules (scan age, Full scan), gold on hand,
 --     Settings and Close,
 --   * a left nav built from registered pages and nav groups, with sidebar
---     cards stacked at its foot (the market card),
+--     cards stacked at its foot (the market card on every page; cards
+--     registered with def.pages show only on those pages),
 --   * the content area (a group header with a segmented control for grouped
 --     pages such as the Auction House),
 --   * a status bar along the bottom.
@@ -122,11 +123,11 @@ local function navEntries()
                 seen[gid] = true
                 local g = ensureGroup(gid)
                 list[#list + 1] = { kind = "group", id = gid, order = g.def.order, title = g.def.title or gid,
-                                    icon = g.def.icon, atlas = g.def.atlas }
+                                    icon = g.def.icon, atlas = g.def.atlas, bottom = g.def.navBottom and true or false }
             end
         else
             list[#list + 1] = { kind = "page", id = page.id, order = page.def.order, title = page.def.title or page.id,
-                                icon = page.def.icon, atlas = page.def.atlas }
+                                icon = page.def.icon, atlas = page.def.atlas, bottom = page.def.navBottom and true or false }
         end
     end
     table.sort(list, byOrder)
@@ -146,7 +147,9 @@ local function resolve(id)
     if id == nil then
         local saved = Data.Get("window.page")
         if saved and saved ~= id then
-            local r = (pages[saved] or groups[saved]) and resolve(saved)
+            -- A noRemember page saved by an older version is skipped too.
+            local skip = pages[saved] and pages[saved].def.noRemember
+            local r = (pages[saved] or groups[saved]) and not skip and resolve(saved)
             if r then return r end
         end
     end
@@ -159,7 +162,11 @@ end
 
 local refreshNav, refreshTitleWidgets, refreshSidebars -- defined below
 
--- def: { title, icon, atlas, order, navGroup, build(parent, page), onShow(page), onHide(page) }
+-- def: { title, icon, atlas, order, navGroup, navBottom, noRemember, build(parent, page), onShow(page), onHide(page) }
+-- noRemember = true: the window does not save this page as the one to
+-- reopen on (settings.window.page keeps the page before it).
+-- navBottom = true puts a top-level page in the nav's bottom slot, just
+-- above the sidebar cards (Settings now, Appearance in a later chunk).
 function Window.RegisterPage(id, def)
     if type(id) ~= "string" or type(def) ~= "table" then
         ns.Print("a page was registered without an id or definition; skipped.")
@@ -179,7 +186,7 @@ function Window.RegisterPage(id, def)
     return page
 end
 
--- def: { title, icon, atlas, order }
+-- def: { title, icon, atlas, order, navBottom }
 function Window.RegisterNavGroup(id, def)
     if type(id) ~= "string" then return nil end
     local g = ensureGroup(id)
@@ -198,13 +205,18 @@ function Window.RegisterTitleWidget(id, def)
     if frame then refreshTitleWidgets() end
 end
 
--- def: { order, build(parent) -> frame }. Stacked at the foot of the nav;
--- the frame sets its own height, Window sets its width.
+-- def: { order, pages, build(parent) -> frame }. Stacked at the foot of the
+-- nav; the frame sets its own height, Window sets its width.
+-- pages = a set of page ids ({ recipes = true }) the card shows on; nil means
+-- every page (the market card). On each page switch only the matching cards
+-- show and the stack is relaid (highest order lowest, so the market card,
+-- order 100, stays at the foot). Hidden cards keep their frames.
 function Window.RegisterSidebar(id, def)
     if type(id) ~= "string" or type(def) ~= "table" then return end
     local old = sidebars[id]
     if old and old.frame then return end
-    sidebars[id] = { id = id, order = def.order, build = def.build }
+    local pageSet = type(def.pages) == "table" and def.pages or nil
+    sidebars[id] = { id = id, order = def.order, build = def.build, pages = pageSet }
     if frame then refreshSidebars() end
 end
 
@@ -440,11 +452,14 @@ local function selectPage(id)
         if prev.frame then prev.frame:Hide() end
     end
     current = id
+    -- def.noRemember (Settings): not saved, so the window reopens on the
+    -- last page that was.
     local w = Data.Get("window")
-    if type(w) == "table" then w.page = id end
+    if type(w) == "table" and not page.def.noRemember then w.page = id end
     frame.esEmpty:Hide()
     updateGroupHeader(page)
     refreshNav()
+    refreshSidebars()   -- page-scoped cards (def.pages) follow the page
     ensureBuilt(page)
     if ns.dead then return end
     if shown then
@@ -489,9 +504,7 @@ local function navItem(i)
     if b then return b end
     b = CreateFrame("Button", nil, nav)
     b:RegisterForClicks("AnyUp")
-    b:SetHeight(NAV_ITEM_H)
-    b:SetPoint("TOPLEFT", nav, "TOPLEFT", 8, -12 - (i - 1) * (NAV_ITEM_H + NAV_GAP))
-    b:SetPoint("TOPRIGHT", nav, "TOPRIGHT", -8, -12 - (i - 1) * (NAV_ITEM_H + NAV_GAP))
+    b:SetHeight(NAV_ITEM_H)   -- placed by refreshNav (top) or layoutNavBottom
     -- Selected / hover background: a rounded rect at the control radius.
     b.esHl = UI.RoundRect(b, { role = "control" })
     -- Selected marker: a 3-unit bar on the nav's left edge, its right-hand
@@ -517,14 +530,47 @@ local function navItem(i)
     return b
 end
 
+-- The bottom-slot entries (navBottom) stack upward from just above the
+-- topmost sidebar card (or the nav's foot), the highest order lowest.
+local function layoutNavBottom()
+    if not frame then return end
+    local nav = frame.esNav
+    local list = nav.esBottom or {}
+    local below = nav.esSideTop
+    for k = #list, 1, -1 do
+        local b = list[k]
+        b:ClearAllPoints()
+        if below then
+            local gap = (below == nav.esSideTop) and 8 or NAV_GAP
+            b:SetPoint("BOTTOMLEFT", below, "TOPLEFT", 0, gap)
+            b:SetPoint("BOTTOMRIGHT", below, "TOPRIGHT", 0, gap)
+        else
+            b:SetPoint("BOTTOMLEFT", nav, "BOTTOMLEFT", 8, 10)
+            b:SetPoint("BOTTOMRIGHT", nav, "BOTTOMRIGHT", -8, 10)
+        end
+        below = b
+    end
+end
+
 refreshNav = function()
     if not frame then return end
     navDirty = false
     local entries = navEntries()
     local curPage = current and pages[current]
     local curGroup = curPage and curPage.def.navGroup
+    local nav = frame.esNav
+    local bottom, top = {}, 0
     for i, e in ipairs(entries) do
         local b = navItem(i)
+        if e.bottom then
+            bottom[#bottom + 1] = b
+        else
+            top = top + 1
+            local y = -12 - (top - 1) * (NAV_ITEM_H + NAV_GAP)
+            b:ClearAllPoints()
+            b:SetPoint("TOPLEFT", nav, "TOPLEFT", 8, y)
+            b:SetPoint("TOPRIGHT", nav, "TOPRIGHT", -8, y)
+        end
         b.esTarget = e.id
         if e.kind == "group" then
             b.esActive = (curGroup == e.id)
@@ -545,9 +591,11 @@ refreshNav = function()
         paintNavItem(b, T())
         b:Show()
     end
-    for i = #entries + 1, #frame.esNav.esItems do
-        frame.esNav.esItems[i]:Hide()
+    for i = #entries + 1, #nav.esItems do
+        nav.esItems[i]:Hide()
     end
+    nav.esBottom = bottom
+    layoutNavBottom()
 end
 
 refreshSidebars = function()
@@ -559,7 +607,13 @@ refreshSidebars = function()
             local f = ns.Call(s.build, "sidebar " .. s.id, nav)
             if f then s.frame = f else s.failed = true end
         end
-        if s.frame then list[#list + 1] = s end
+        if s.frame then
+            if not s.pages or (current and s.pages[current]) then
+                list[#list + 1] = s
+            else
+                s.frame:Hide()
+            end
+        end
     end
     table.sort(list, byOrder)
     -- Highest order at the bottom, the rest stacked above it.
@@ -577,6 +631,8 @@ refreshSidebars = function()
         f:Show()
         prev = f
     end
+    nav.esSideTop = prev   -- bottom-slot nav entries sit above it
+    layoutNavBottom()
 end
 
 refreshTitleWidgets = function()

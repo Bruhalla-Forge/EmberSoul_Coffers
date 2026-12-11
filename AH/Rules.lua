@@ -9,8 +9,8 @@
 --     mode,          -- "pct" (percent under the cheapest) | "amt" (fixed copper under) | "match" (usual price)
 --     pct,           -- 0-50, used when mode = "pct"
 --     amt,           -- copper, used when mode = "amt"
---     floor,         -- "none" | "usual" (floorPct % of usual) | "fixed" (floorFixed) | "cost" (chunk 2: craft cost + floorPct %)
---     floorPct,      -- 0-200 (% of usual) or, for "cost", % over the craft cost
+--     floor,         -- "none" | "usual" (floorPct % of usual) | "fixed" (floorFixed) | "cost" (crafting cost + floorPct %)
+--     floorPct,      -- 0-200 (% of usual) or, for "cost", 0-500 % over the crafting cost
 --     floorFixed,    -- copper, used when floor = "fixed"
 --     below,         -- "hold" (keep it in the bags) | "floor" (post at the floor)
 --     empty,         -- nobody else selling: "usual" | "usual120" (usual + 20%)
@@ -56,9 +56,8 @@ local TEMPLATES = {
       fields = { mode = "match", floor = "none", dur = 3 } },
     { key = "patient", name = "Patient seller",
       fields = { mode = "amt", amt = 1, floor = "usual", floorPct = 100, below = "hold", empty = "usual120", dur = 3 } },
-    -- Needs craft costs, which arrive with the professions chunk (chunk 2).
-    { key = "crafter", name = "Crafter's margin", disabled = true,
-      note = "Needs crafting costs, which come with the professions update.",
+    -- The floor is the crafting cost (Sell passes ns.Craft.Cost.FloorCost).
+    { key = "crafter", name = "Crafter's margin",
       fields = { mode = "pct", pct = 2, floor = "cost", floorPct = 10, below = "floor", dur = 2 } },
     { key = "clear", name = "Clear out",
       fields = { mode = "pct", pct = 10, floor = "none", dur = 2 } },
@@ -203,7 +202,7 @@ end
 ---------------------------------------------------------------------------
 
 -- Floor in copper: 0 = no floor, nil = cannot be worked out (no usual price,
--- or a craft-cost floor before chunk 2).
+-- or a crafting-cost floor with no cost known for the item).
 function Rules.FloorOf(r, usual, cost)
     if r.floor == "none" then return 0 end
     if r.floor == "usual" then
@@ -222,7 +221,8 @@ function Rules.FloorOf(r, usual, cost)
 end
 
 -- info = { usual = copper|nil, lowest = copper|0|nil (0 = nobody else
--- selling, nil = unknown), cost = copper|nil (chunk 2) }.
+-- selling, nil = unknown), cost = copper|nil (crafting cost: the cost basis
+-- of AH buys and crafts, else the recipe's reagent price; Cost.FloorCost) }.
 -- rule = a rule table or nil (no rule: the usual price).
 -- Returns { status = "ready"|"hold"|"check"|"none", price, base, floor,
 --           atFloor, hold, empty, noUsual, noFloorData, over }.
@@ -363,9 +363,6 @@ function Rules.Sentence(rule)
     else
         s = s .. " If nobody else is selling, use the usual price."
     end
-    if r.floor == "cost" then
-        s = s .. " (Craft costs come with the professions update; until then it waits for you.)"
-    end
     return s .. " Post " .. durationPhrase(r.dur) .. "."
 end
 
@@ -409,7 +406,7 @@ function Rules.Why(rule, info, res)
     end
     if res.noFloorData then
         if r.floor == "cost" then
-            return "This rule's floor needs a crafting cost, which comes with the professions update. It would post at " ..
+            return "No crafting cost known yet for this item, so the floor can't be checked. It would post at " ..
                 plain(res.price) .. ". Take a look first."
         end
         return "There is no usual price yet, so your floor can't be checked. Your rule would post at " ..
@@ -440,16 +437,24 @@ function Rules.Why(rule, info, res)
     return s
 end
 
--- The editor's live example. sample = { name, usual, lowest } or nil.
+-- The editor's live example. sample = { name, usual, lowest, cost } or nil.
 function Rules.Example(rule, sample)
+    local costFloor = type(rule) == "table" and rule.floor == "cost"
     if not sample or not (sample.usual or (sample.lowest and sample.lowest > 0)) then
-        sample = { usual = 120000, lowest = 100000 }
+        sample = { usual = 120000, lowest = 100000, cost = 95000 }
     end
     local res = Rules.Price(rule, sample)
     local start
     if sample.name then
         start = "Today on " .. sample.name .. ": cheapest is " ..
-            ((sample.lowest and sample.lowest > 0) and plain(sample.lowest) or "nobody") .. ", so this rule "
+            ((sample.lowest and sample.lowest > 0) and plain(sample.lowest) or "nobody")
+        if costFloor then
+            start = start .. (sample.cost and (", crafting cost " .. plain(sample.cost)) or ", no crafting cost known")
+        end
+        start = start .. ", so this rule "
+    elseif costFloor then
+        start = "For example, with the cheapest at " .. plain(sample.lowest) .. " and a crafting cost of " ..
+            plain(sample.cost) .. ", this rule "
     else
         start = "For example, with the cheapest at " .. plain(sample.lowest) .. " and a usual price of " ..
             plain(sample.usual) .. ", this rule "

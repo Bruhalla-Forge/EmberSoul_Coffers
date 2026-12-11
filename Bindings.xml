@@ -10,4 +10,8 @@
 	<Binding name="CLICK EmberSoulCoffersPostNextButton:LeftButton" category="BINDING_HEADER_EMBERSOULCOFFERS"/>
 	<Binding name="CLICK EmberSoulCoffersCancelNextButton:LeftButton" category="BINDING_HEADER_EMBERSOULCOFFERS"/>
 	<Binding name="CLICK EmberSoulCoffersRepostNextButton:LeftButton" category="BINDING_HEADER_EMBERSOULCOFFERS"/>
+	<!-- Craft next clicks a hidden secure button (Craft/Queue.lua): it crafts the
+	     next queued recipe, or opens its profession when that is what comes next.
+	     UNVERIFIED (T10, T16). -->
+	<Binding name="CLICK EmberSoulCoffersCraftNextButton:LeftButton" category="BINDING_HEADER_EMBERSOULCOFFERS"/>
 </Bindings>

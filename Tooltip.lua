@@ -11,7 +11,10 @@
 -- Post-calls cannot be removed, so the fail-safe undo just switches it off.
 --
 -- Extension point: Tooltip.AddLineProvider(setting, fn) adds a line after
--- ~sells per day (chunk 2's "Used in N of your recipes" uses "usedIn").
+-- ~sells per day. One provider per setting key: a later one with the same
+-- key replaces the earlier one, so a line is never added twice.
+-- Built in (chunk 2): "Used in" / "N of your recipes" (setting "usedIn"),
+-- counted by ns.Craft.Recipes.UsedIn (looked up at hover time).
 
 local ADDON, ns = ...
 local Tooltip, Theme, UI, Data = ns.Tooltip, ns.Theme, ns.UI, ns.Data
@@ -26,11 +29,31 @@ local providers = {}        -- { setting, fn(itemID) -> label, text }
 local done = setmetatable({}, { __mode = "k" }) -- tooltip -> { link, lines } after our lines
 
 -- fn(itemID) returns label, valueText (or nil for no line). setting is the
--- key under settings.tooltip that turns the line on and off.
+-- key under settings.tooltip that turns the line on and off; a provider for
+-- a key that already has one replaces it (in the same place).
 function Tooltip.AddLineProvider(setting, fn)
     if type(fn) ~= "function" then return end
+    if setting ~= nil then
+        for _, p in ipairs(providers) do
+            if p.setting == setting then
+                p.fn = fn
+                return
+            end
+        end
+    end
     providers[#providers + 1] = { setting = setting, fn = fn }
 end
+
+-- "Used in" / "2 of your recipes": how many saved recipes of this market's
+-- characters take the item as a reagent. Nothing until the recipe cache
+-- (Craft/Recipes.lua) is loaded and knows the item.
+Tooltip.AddLineProvider("usedIn", function(itemID)
+    local R = ns.Craft and ns.Craft.Recipes
+    if not R or type(R.UsedIn) ~= "function" then return nil end
+    local n = tonumber(R.UsedIn(itemID))
+    if not n or n <= 0 then return nil end
+    return "Used in", n .. " of your recipes"
+end)
 
 local function lineOn(key)
     return Data.Get("tooltip." .. key) ~= false
@@ -194,7 +217,8 @@ ns.Probe.Register("tooltip", function(add)
     local on = {}
     for _, k in ipairs(keys) do on[#on + 1] = k .. "=" .. (lineOn(k) and "on" or "off") end
     add("settings: %s", table.concat(on, " "))
-    add("extra line providers: %d", #providers)
+    add("extra line providers: %d; recipe counts for \"Used in\": %s", #providers,
+        tostring(ns.Craft ~= nil and ns.Craft.Recipes ~= nil and type(ns.Craft.Recipes.UsedIn) == "function"))
     local ok, name, link = pcall(GameTooltip.GetItem, GameTooltip)
     if ok and link and not ns.AnySecret(name, link) then
         add("GameTooltip shows %s (T9)", tostring(link))

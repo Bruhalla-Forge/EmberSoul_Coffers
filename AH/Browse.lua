@@ -16,6 +16,13 @@
 --     120% of the usual price needs one more press first.
 -- Queries (browse, listings, more results) go through the search queue
 -- (ns.Scan.Enqueue) and only start from a player action.
+--
+-- Shopping list (chunk 2): the "Shopping list" chip swaps the results card
+-- for the shopping panel (built by AH/Shopping.lua into the same spot).
+-- Its Buy next uses this page's own buy path: Browse.ShopStep runs one step
+-- per press for the next item (select and look up, then Buy now, or quote
+-- then confirm for commodities), with the same price re-check and 120% ask.
+-- Every buy that lands fires ShoppingBought(itemID, qty).
 
 local ADDON, ns = ...
 local AH, UI, Theme, Data = ns.AH, ns.UI, ns.Theme, ns.Data
@@ -88,10 +95,13 @@ local S = {
     listings = nil,       -- listings of the selected item (items or commodities)
     listingsFull = true,
     lookup = false,       -- a listing search for the selection is out
+    lookupTimedOut = nil, -- itemID whose listing search got no answer (Buy next skips it)
     target = nil,         -- items: the cheapest listing we would buy
     qty = 1,              -- commodities: quantity on the stepper
     status = nil,         -- one-line message in the detail pane
     waitingInfo = false,  -- some rows wait for ITEM_KEY_ITEM_INFO_RECEIVED
+    shopping = false,     -- the shopping panel shows instead of the results
+    quietUntil = 0,       -- GetTime(): browse results before this are not ours (shopping key search)
 }
 
 -- The buy in progress (one at a time).
@@ -344,6 +354,8 @@ function Browse.Search(text)
         return
     end
     if text ~= nil then S.text = text end
+    if S.shopping and Browse.ShowShopping then Browse.ShowShopping(false) end
+    S.quietUntil = 0
     local query = buildQuery()
     cancelHandle(S.searchHandle)
     S.awaiting, S.failed, S.searched = true, false, true
@@ -377,6 +389,7 @@ local function lookupListings()
     local r = S.sel
     if not r or not isOpen() then return end
     S.lookup = true
+    S.lookupTimedOut = nil
     local key, ks = r.key, r.ks
     -- Only the newest lookup waits in the queue (each one spends throttle).
     cancelHandle(S.lookupHandle)
@@ -390,6 +403,8 @@ local function lookupListings()
         S.lookupTimer = nil
         if S.lookup then
             S.lookup = false
+            -- Buy next skips this item instead of asking again forever.
+            S.lookupTimedOut = S.sel and S.sel.itemID
             if updateBuy then updateBuy() end
         end
     end, "browse lookup timer")
@@ -502,6 +517,7 @@ end
 
 local function onListings(r, list, full)
     S.listings, S.listingsFull, S.lookup = list, full, false
+    S.lookupTimedOut = nil
     if r.isCommodity then
         local maxQty = math.max(1, availableUnits())
         if S.qty > maxQty then S.qty = maxQty end
@@ -723,6 +739,9 @@ end
 
 local function onBrowseResults(event, added)
     if not S.sent then return end -- not our search (e.g. the game's favourites)
+    -- The shopping list's one-query key search (T26) may answer here: those
+    -- rows are not this page's search results (Prices still records them).
+    if GetTime() < S.quietUntil then return end
     S.awaiting = false
     if event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" and type(added) == "table" then
         for _, info in ipairs(added) do S.raw[#S.raw + 1] = info end
@@ -751,6 +770,8 @@ ns.On("ITEM_KEY_ITEM_INFO_RECEIVED", function()
         for _, r in ipairs(S.rows) do
             if not r.loaded then fillRow(r) end
         end
+        -- A shopping-list item selected outside the results.
+        if S.sel and not S.sel.loaded then fillRow(S.sel) end
         applyView()
         if updateList then updateList() end
         if updateDetail then updateDetail() end
@@ -760,6 +781,7 @@ end, "browse item info")
 ns.On("ITEM_SEARCH_RESULTS_UPDATED", function(_, itemKey)
     local r = S.sel
     if not r or not itemKey or keyString(itemKey) ~= r.ks then return end
+    if r.isCommodity == nil then r.isCommodity = false end -- a shopping item not yet known
     local list, full = readItemListings(r.key)
     onListings(r, list, full)
 end, "browse item listings")
@@ -830,10 +852,24 @@ end, "browse quote gone")
 ns.On("COMMODITY_PURCHASE_SUCCEEDED", function()
     if B.stage ~= "buying" or B.kind ~= "commodity" then return end
     local r = S.sel
-    local qty, total = B.qty, B.quoteTotal
+    local qty, total, itemID = B.qty, B.quoteTotal, B.itemID
     resetBuy()
+    -- Those units are gone: take them off the cheapest price levels so the
+    -- next Buy next step (and the stepper) works from what is left.
+    if S.listings and qty and qty > 0 then
+        local left = qty
+        while left > 0 and S.listings[1] do
+            local l = S.listings[1]
+            local take = math.min(l.qty, left)
+            l.qty = l.qty - take
+            left = left - take
+            if l.qty <= 0 then table.remove(S.listings, 1) end
+        end
+        S.qty = math.max(1, math.min(S.qty, availableUnits()))
+    end
     -- The cost was handed to Prices.ExpectPurchase at the confirm press.
     ns.Print("bought %d %s for %s.", qty or 0, itemName(r), money(total))
+    if itemID and qty then ns.Fire("ShoppingBought", itemID, qty) end
     S.status = "Bought. Press Refresh to see what is left."
     if updateDetail then updateDetail() end
 end, "browse commodity bought")
@@ -851,6 +887,7 @@ ns.On("AUCTION_HOUSE_PURCHASE_COMPLETED", function(_, auctionID)
     resetBuy()
     if itemID and qty and amount then call(Prices, "AddCost", itemID, qty, amount) end
     ns.Print("bought %s for %s.", itemName(r), money(amount))
+    if itemID and qty then ns.Fire("ShoppingBought", itemID, qty) end
     -- That listing is gone; the next press buys the next cheapest one.
     if S.listings then
         for i, l in ipairs(S.listings) do
@@ -888,6 +925,7 @@ function Browse.Select(r)
     resetBuy()
     S.sel = r
     S.listings, S.target, S.listingsFull = nil, nil, true
+    S.lookupTimedOut = nil
     S.qty = 1
     if r then lookupListings() end
     if updateDetail then updateDetail() end
@@ -1361,6 +1399,12 @@ local function build(parent, page)
         updateList()
     end, { tooltip = "Deals only", tooltipBody = "Only items listed at least 5% under their usual price." })
     deals:SetPoint("RIGHT", usable, "LEFT", -6, 0)
+    -- The shopping list (AH/Shopping.lua): swaps the results card for its panel.
+    local shop = UI.Chip(parent, "Shopping list", function(_, on)
+        Browse.ShowShopping(on)
+    end, { tooltip = "Shopping list", tooltipBody = "What your craft queue is missing, and what you added by hand. Search them all, then buy them one press at a time." })
+    shop:SetPoint("RIGHT", deals, "LEFT", -6, 0)
+    S.shopChip = shop
     local search = UI.Input(parent, {
         search = true,
         placeholder = "Search items, or shift-click any item link",
@@ -1371,7 +1415,7 @@ local function build(parent, page)
         end,
     })
     search:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
-    search:SetPoint("RIGHT", deals, "LEFT", -8, 0)
+    search:SetPoint("RIGHT", shop, "LEFT", -8, 0)
     S.search = search
 
     -- Detail pane on the right, results table on the left.
@@ -1385,8 +1429,151 @@ local function build(parent, page)
 
     buildList(card)
     buildDetail(pane)
+    S.card = card
+
+    -- The shopping panel takes the results card's place while it shows.
+    local Shopping = ns.Shopping
+    if Shopping and type(Shopping.BuildPanel) == "function" then
+        local sp = Shopping.BuildPanel(parent)
+        if sp then
+            sp:SetPoint("TOPLEFT", card, "TOPLEFT", 0, 0)
+            sp:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", 0, 0)
+            S.shopPanel = sp
+        end
+    end
+    Browse.ShowShopping(S.shopping)
     updateList()
     updateDetail()
+end
+
+-- Shows the shopping panel (true) or the search results (false). Works
+-- before the page is built: the choice applies when it builds.
+function Browse.ShowShopping(on)
+    on = (on and S.shopPanel ~= nil or (on and not S.card)) and true or false
+    S.shopping = on
+    if S.card then S.card:SetShown(not (on and S.shopPanel)) end
+    if S.shopPanel then S.shopPanel:SetShown(on) end
+    if S.shopChip then S.shopChip:SetOn(on) end
+    if on then UI.ClosePopover() end
+end
+
+function Browse.IsShoppingShown()
+    return S.shopping and S.shopPanel ~= nil and S.shopPanel:IsVisible() or false
+end
+
+-- The next browse results within `seconds` are not this page's (the
+-- shopping list's one-query key search, T26).
+function Browse.QuietResults(seconds)
+    S.quietUntil = GetTime() + (tonumber(seconds) or 0)
+end
+
+---------------------------------------------------------------------------
+-- Shopping list steps (AH/Shopping.lua's Buy next). One press, one step.
+---------------------------------------------------------------------------
+
+-- Selects an item by itemID (its base item key) in the detail pane and looks
+-- up its listings. A no-op if it is already selected.
+function Browse.SelectItem(itemID)
+    itemID = tonumber(itemID)
+    if not itemID then return end
+    if S.sel and S.sel.itemID == itemID then
+        if not S.listings and not S.lookup then lookupListings() end
+        if updateDetail then updateDetail() end
+        return
+    end
+    local key = C_AuctionHouse.MakeItemKey(itemID)
+    if type(key) ~= "table" then return end
+    local low = call(Prices, "GetLowest", itemID)
+    local listed = call(Prices, "GetListed", itemID)
+    local r = { key = key, ks = keyString(key), itemID = itemID, qty = listed, min = low }
+    fillRow(r)
+    Browse.Select(r)
+end
+
+-- What one Buy next press would do for itemID (need = how many to buy):
+-- returns kind, text. Kinds: "closed", "select", "lookup", "busy", "none",
+-- "quote" (commodity: get the price), "confirm" (commodity: buy at the
+-- quote), "buy" (item: buy the cheapest listing), "ask" (the 120% press).
+function Browse.ShopState(itemID, need, name)
+    name = name or "it"
+    need = math.max(1, tonumber(need) or 1)
+    if not isOpen() then return "closed", "Visit an auctioneer to buy them." end
+    local r = S.sel
+    if not r or r.itemID ~= itemID then
+        return "select", string.format("Next: %d \195\151 %s. Press Buy next to look it up.", need, name)
+    end
+    if B.stage == "quoting" then return "busy", "Getting the price..." end
+    if B.stage == "buying" then return "busy", "Buying..." end
+    if not S.listings then
+        if S.lookup then return "lookup", "Looking up " .. name .. "..." end
+        if S.lookupTimedOut == itemID then
+            return "none", "No answer for " .. name .. ". Skipping it for now."
+        end
+        return "select", string.format("Next: %d \195\151 %s. Press Buy next to look it up.", need, name)
+    end
+    if r.isCommodity then
+        if B.stage == "quoted" then
+            if B.needAsk and not askGiven("commodity", B.itemID, B.quoteUnit) then
+                return "ask", "The quote is above the usual price. Press Buy next to go on."
+            end
+            return "confirm", string.format("Press Buy next to confirm %d for %s.", B.qty or 0, money(B.quoteTotal))
+        end
+        local avail = availableUnits()
+        if avail < 1 then return "none", "Nothing listed for " .. name .. " right now." end
+        local n = math.min(need, avail)
+        local total = commodityCost(n)
+        if B.askFor == "commodity" then return "ask", "Above the usual price. Press Buy next again to buy " .. n .. "." end
+        return "quote", string.format("Press Buy next to get the price for %d \195\151 %s (about %s).", n, name, money(total))
+    end
+    local t = S.target
+    if not t or not t.buyout or t.buyout <= 0 then
+        return "none", "No buyout listed for " .. name .. " right now."
+    end
+    if B.askFor == "buy" then return "ask", "Above the usual price. Press Buy next again to buy it." end
+    local qty = (t.qty and t.qty > 1) and (t.qty .. " \195\151 ") or ""
+    return "buy", string.format("Press Buy next to buy %s%s for %s.", qty, name, money(t.buyout))
+end
+
+-- One press of Buy next for itemID. Call ONLY directly inside a button's
+-- click: at most one restricted call (PlaceBid, StartCommoditiesPurchase or
+-- ConfirmCommoditiesPurchase) happens here, through this page's buy path.
+function Browse.ShopStep(itemID, need)
+    itemID = tonumber(itemID)
+    if not itemID or not isOpen() then return "closed" end
+    need = math.max(1, tonumber(need) or 1)
+    local r = S.sel
+    if not r or r.itemID ~= itemID then
+        Browse.SelectItem(itemID)
+        return "select"
+    end
+    if B.stage == "quoting" or B.stage == "buying" then return "busy" end
+    if not S.listings then
+        if not S.lookup then
+            lookupListings()
+            updateBuy()
+        end
+        return "lookup"
+    end
+    if r.isCommodity then
+        if B.stage == "idle" then
+            local avail = availableUnits()
+            if avail < 1 then return "none" end
+            local n = math.min(need, avail)
+            if n ~= S.qty then
+                S.qty = n
+                -- A new quantity needs its own extra press above 120%.
+                if B.askFor == "commodity" then
+                    cancelTimer(B.askTimer)
+                    B.askTimer, B.askFor, B.askID, B.askEach = nil, nil, nil, nil
+                end
+            end
+        end
+        onBuyCommodity()
+        return "buy"
+    end
+    if not S.target or not S.target.buyout or S.target.buyout <= 0 then return "none" end
+    onBuyItem()
+    return "buy"
 end
 
 ---------------------------------------------------------------------------
@@ -1429,7 +1616,7 @@ updateList = function()
 end
 
 -- Labels, enables and texts of the buy section.
-updateBuy = function()
+local function paintBuy()
     if not d.body then return end
     local r = S.sel
     d.status:SetText(S.status or "")
@@ -1535,6 +1722,12 @@ updateBuy = function()
         d.bid:SetLabel("Bid")
     end
     d.bid:SetEnabled(canBid and true or false)
+end
+
+-- The shopping panel's Buy next follows the same state.
+updateBuy = function()
+    paintBuy()
+    ns.Fire("BrowseBuyUpdated")
 end
 
 updateDetail = function()
@@ -1683,4 +1876,5 @@ ns.Probe.Register("browse", function(add)
         type(AuctionCategories) == "table" and tostring(#AuctionCategories) or "not loaded",
         Browse.linkHooked and "on" or "off")
     add("search queue: %s", Scan.Enqueue and "Scan.Enqueue" or "direct (Scan not loaded)")
+    add("shopping panel: built %s, shown %s", tostring(S.shopPanel ~= nil), tostring(Browse.IsShoppingShown()))
 end)

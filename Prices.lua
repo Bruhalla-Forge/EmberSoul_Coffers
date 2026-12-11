@@ -18,10 +18,11 @@
 --   ~per day = listed quantity that disappeared from one daily point to the
 --             next, averaged over the days covered (needs >= 4 points over
 --             >= 3 days, else nil). Always shown with "~".
--- Cost basis (costBasis[itemID] = { qty, copper }) from our own AH buys.
+-- Cost basis (costBasis[itemID] = { qty, copper }) from our own AH buys and,
+-- since chunk 2, from crafted output.
 --
 -- Public (contract 8.1): Record, BeginBatch, EndBatch, GetUsual, GetLowest,
--- GetPerDay, GetHistory, AddCost, GetCost, ScanAge.
+-- GetPerDay, GetHistory, AddCost, GetCost, ScanAge; chunk 2: AddCraftedCost.
 -- Extras: GetListed, MarkGone, CaptureBrowseResults, CaptureItemSearch,
 -- CaptureCommoditySearch, ExpectPurchase.
 -- Signal: PricesUpdated(marketKey, itemIDs set or nil for many).
@@ -375,6 +376,14 @@ end
 -- Public: a purchase made from our own pages.
 function Prices.AddCost(itemID, qty, copper)
     ownBuyAt = GetTime()
+    return addCost(itemID, qty, copper)
+end
+
+-- Crafted output (chunk 2): qty items made for copper in total (what the
+-- craft that made them cost). It joins the same cost basis as AH buys but
+-- never sets the own-buy mark, so the commodity last-quote fallback below is
+-- not affected. Craft/Recipes.lua books it on TRADE_SKILL_ITEM_CRAFTED_RESULT.
+function Prices.AddCraftedCost(itemID, qty, copper)
     return addCost(itemID, qty, copper)
 end
 

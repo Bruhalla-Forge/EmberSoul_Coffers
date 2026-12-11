@@ -111,7 +111,16 @@ local function infoFor(itemID)
             end
         end
     end
-    return { usual = usual, lowest = low }
+    -- Crafting cost for a "cost" floor: what we paid (AH buys and crafts),
+    -- else the recipe's reagent price (ns.Craft.Cost, looked up now: the
+    -- Craft files load after this one). nil when unknown.
+    local cost
+    local Cost = ns.Craft and ns.Craft.Cost
+    if Cost and type(Cost.FloorCost) == "function" then
+        local c = Cost.FloorCost(itemID)
+        if type(c) == "number" and c > 0 then cost = c end
+    end
+    return { usual = usual, lowest = low, cost = cost }
 end
 
 -- Sellable items in the bags, one entry per itemID (counts summed).
@@ -779,6 +788,8 @@ end, "sell ah closed")
 ns.Listen("InventoryChanged", function() markDirty() end, "sell inventory")
 ns.Listen("PricesUpdated", function() markDirty() end, "sell prices")
 ns.Listen("RulesChanged", function() markDirty() end, "sell rules")
+-- Crafting costs (Craft/Recipes.lua) feed the "cost" floor.
+ns.Listen("CraftCostsChanged", function() markDirty() end, "sell craft costs")
 ns.Listen("SettingsChanged", function(path)
     if path == "ahCutPct" or path == "ahCutMeasured" then updateDetail() end
 end, "sell settings")
@@ -818,7 +829,7 @@ local function sampleFor(gi)
         if e and e.info and (e.info.usual or (e.info.lowest and e.info.lowest > 0)) then pick = e end
     end
     if not pick then return nil end
-    return { name = pick.name, usual = pick.info.usual, lowest = pick.info.lowest }
+    return { name = pick.name, usual = pick.info.usual, lowest = pick.info.lowest, cost = pick.info.cost }
 end
 
 local function appliesText(gi)
@@ -863,8 +874,17 @@ editorChanged = function()
     V.edPct:SetShown(d.mode == "pct")
     V.edPctSuffix:SetShown(d.mode == "pct")
     V.edAmt:SetShown(d.mode == "amt")
-    V.edFloorPct:SetShown(d.floor == "usual")
-    V.edFloorPctSuffix:SetShown(d.floor == "usual")
+    local pctFloor = d.floor == "usual" or d.floor == "cost"
+    V.edFloorPlus:SetShown(d.floor == "cost")
+    V.edFloorPct:ClearAllPoints()
+    if d.floor == "cost" then
+        V.edFloorPct:SetPoint("LEFT", V.edFloorPlus, "RIGHT", 4, 0)
+    else
+        V.edFloorPct:SetPoint("LEFT", V.edFloor, "RIGHT", 8, 0)
+    end
+    V.edFloorPct:SetShown(pctFloor)
+    V.edFloorPctSuffix:SetText(d.floor == "cost" and "%" or "% of usual")
+    V.edFloorPctSuffix:SetShown(pctFloor)
     V.edFloorFixed:SetShown(d.floor == "fixed")
     V.edBelowRow:SetAlpha(d.floor == "none" and 0.4 or 1)
 
@@ -1032,29 +1052,36 @@ local function buildDrawer(pageFrame)
     V.edAmt:SetPoint("LEFT", V.edMode, "RIGHT", 8, 0)
 
     local floorRow = formRow("Never below")
+    -- "Cost" (crafting cost + N %) is short so the Fixed money boxes still fit.
     V.edFloor = UI.Segmented(floorRow, {
+        { value = "cost", label = "Cost", tooltip = "Your crafting cost plus a margin." },
         { value = "usual", label = "Usual", tooltip = "A percentage of the usual price." },
         { value = "fixed", label = "Fixed", tooltip = "A fixed price." },
         { value = "none", label = "None", tooltip = "No floor." },
     }, function(v)
         local d = draft()
         if d then
+            local was = d.floor
             d.floor = v
-            if v == "usual" and (d.floorPct < 1 or d.floorPct > 200) then d.floorPct = 90 end
+            -- One percent field serves both: a fresh choice starts from its default.
+            if v == "usual" and was ~= "usual" then d.floorPct = 90 end
+            if v == "cost" and was ~= "cost" then d.floorPct = 10 end
             V.edFloorPct:SetText(tostring(d.floorPct))
             editorChanged()
         end
     end, { value = "none" })
     V.edFloor:SetPoint("LEFT", floorRow, "LEFT", 104, 0)
+    V.edFloorPlus = UI.Text(floorRow, "small", "textDim", { text = "+" })
+    V.edFloorPlus:SetPoint("LEFT", V.edFloor, "RIGHT", 8, 0)
     V.edFloorPct = UI.Input(floorRow, { width = 44, numeric = true, maxLetters = 3,
         onChange = function(text, userInput)
             local d = draft()
             if userInput and d then
-                d.floorPct = max(0, min(200, tonumber(text) or 0))
+                d.floorPct = max(0, min(d.floor == "cost" and 500 or 200, tonumber(text) or 0))
                 editorChanged()
             end
         end })
-    V.edFloorPct:SetPoint("LEFT", V.edFloor, "RIGHT", 8, 0)
+    V.edFloorPct:SetPoint("LEFT", V.edFloor, "RIGHT", 8, 0) -- re-anchored after "+" for a cost floor
     V.edFloorPctSuffix = UI.Text(floorRow, "small", "textDim", { text = "% of usual" })
     V.edFloorPctSuffix:SetPoint("LEFT", V.edFloorPct, "RIGHT", 4, 0)
     V.edFloorFixed = UI.MoneyInput(floorRow, { goldWidth = 40, onChange = function(c)

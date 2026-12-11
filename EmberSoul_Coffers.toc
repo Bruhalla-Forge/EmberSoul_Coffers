@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: EmberSoul Coffers
-## Notes: All-in-one gold addon: the Auction House in one window, prices in tooltips, sell rules and full scans.
+## Notes: All-in-one gold addon: the Auction House in one window, prices in tooltips, sell rules, full scans, and crafting profit with a craft queue.
 ## Author: ExGadris
-## Version: 0.1.0
+## Version: 0.2.0
 ## IconTexture: Interface\AddOns\EmberSoul_Coffers\Media\logo.png
 ## SavedVariables: EmberSoulCoffersDB
 ## OptionalDeps: DaylightUI, DaylightUI_AuctionHouse
@@ -22,8 +22,15 @@ UI\Window.lua
 Tooltip.lua
 AH\Takeover.lua
 AH\Browse.lua
+AH\Shopping.lua
 AH\Rules.lua
 AH\Sell.lua
 AH\MyAuctions.lua
+Craft\Recipes.lua
+Craft\Takeover.lua
+Craft\Queue.lua
+Craft\WhatToMake.lua
+Craft\RecipesPage.lua
+Craft\ProfessionWindow.lua
 Setup\Welcome.lua
 Setup\Settings.lua

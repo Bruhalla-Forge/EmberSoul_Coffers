@@ -6,7 +6,10 @@
 --      saved until the last step. "Use it on" all characters or just this
 --      one; with class colour, Ember or class-coloured buttons.
 --   2. Who runs the Auction House window (the DaylightUI line and choice
---      only when its Auction House module is loaded).
+--      only when its Auction House module is loaded). When DaylightUI's
+--      profession window is on, the same step also asks who runs the
+--      profession window (plan decision 6); otherwise owners.prof keeps its
+--      default, EmberSoul Coffers.
 --   3. Your market, with Change. Then "Open EmberSoul Coffers".
 -- Until step 3 is finished, db.setup.done stays false, so Data.CanWrite()
 -- is false and no prices, inventory or scans are written.
@@ -69,6 +72,13 @@ local function daylightOn()
     return C_AddOns.IsAddOnLoaded("DaylightUI_AuctionHouse") and true or false
 end
 
+-- DaylightUI's profession window is on (Craft/Takeover.lua decides).
+local function profDaylightOn()
+    local tk = ns.Craft and ns.Craft.Takeover
+    if tk and tk.DaylightActive then return tk.DaylightActive() and true or false end
+    return false
+end
+
 local function rulesetLabel(key)
     for _, r in ipairs(Data.RULESETS) do
         if r.key == key then return r.label end
@@ -108,9 +118,11 @@ local function freshState()
         buttons = look.buttons or "ember",
         scope = (Data.LookName() ~= "Default") and "char" or "all",
         owner = Data.Get("owners.ah") or "coffers",
+        profOwner = Data.Get("owners.prof") or "coffers",
         picking = false,
     }
     if s.owner == "daylight" and not daylightOn() then s.owner = "coffers" end
+    if s.profOwner == "daylight" and not profDaylightOn() then s.profOwner = "coffers" end
 
     local region, ruleset = string.match(Data.MarketKey() or "", "^([^%-]+)%-([^%-]+)")
     if region then
@@ -243,10 +255,28 @@ local function buildStep2(p)
         { value = state.owner, height = 52, gap = 10 })
     p.esGroup:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -10)
     p.esGroup:SetPoint("RIGHT", p, "RIGHT")
+
+    -- Plan decision 6: with DaylightUI's profession window on, ask here too.
+    -- A compact row (heading + segment) so the step still fits the window.
+    if profDaylightOn() then
+        p.esProfAsked = true
+        local h2 = UI.Text(p, "body", "text",
+            { text = "Who runs the profession window? DaylightUI's is on, and only one can own it." })
+        h2:SetPoint("TOPLEFT", p.esGroup, "BOTTOMLEFT", 0, -16)
+        h2:SetPoint("RIGHT", p, "RIGHT")
+        h2:SetJustifyH("LEFT")
+        p.esProf = UI.Segmented(p, {
+            { value = "coffers", label = "EmberSoul Coffers", tooltip = "Replaces the game's profession window." },
+            { value = "daylight", label = "DaylightUI", tooltip = "Keep its window. EmberSoul Coffers still saves your recipes." },
+            { value = "blizzard", label = "The game's own window", tooltip = "Blizzard's window. EmberSoul Coffers still saves your recipes." },
+        }, function(value) state.profOwner = value end, { value = state.profOwner, equal = true })
+        p.esProf:SetPoint("TOPLEFT", h2, "BOTTOMLEFT", 0, -8)   -- sizes itself
+    end
 end
 
 local function refreshStep2(p)
     p.esGroup:SetValue(state.owner)
+    if p.esProf then p.esProf:SetValue(state.profOwner) end
 end
 
 ---------------------------------------------------------------------------
@@ -399,6 +429,9 @@ local function finish()
         Data.SaveLook(fields, "all")   -- no character key yet: fall back to all characters
     end
     Data.Set("owners.ah", state.owner)   -- Takeover announces OwnerChanged
+    if steps[2] and steps[2].esProfAsked then
+        Data.Set("owners.prof", state.profOwner)   -- Craft/Takeover announces it
+    end
     if not wasDone then Data.FinishSetup() end
     Theme.ClearPreview()
 
