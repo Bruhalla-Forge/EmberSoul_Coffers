@@ -46,27 +46,39 @@ local ROW_HEIGHT = 34
 -- for a full "12g 34s 56c" price.
 local COLUMNS = {
     { key = "name", label = "Item", width = "fill", minWidth = 120 },
+    { key = "lvl", label = "Lvl", width = 30, justify = "RIGHT", sortable = true },
     { key = "listed", label = "Listed", width = 48, justify = "RIGHT", sortable = true },
     { key = "lowest", label = "Lowest", width = 84, minWidth = 72, justify = "RIGHT", sortable = true },
     { key = "usual", label = "Usual", width = 84, minWidth = 72, justify = "RIGHT", sortable = true },
     { key = "pct", label = "vs usual", width = 60, justify = "RIGHT", sortable = true },
 }
 local COLUMN_OPTS = { padLeft = 10, padRight = 8, gap = 8 }
+-- The same columns without Lvl (the same column tables, so header label
+-- widths carry over): used when the list is too narrow to keep the Item
+-- column at its minWidth with Lvl shown (fitLvl below).
+local COLUMNS_NO_LVL = {}
+for _, col in ipairs(COLUMNS) do
+    if col.key ~= "lvl" then COLUMNS_NO_LVL[#COLUMNS_NO_LVL + 1] = col end
+end
 
 -- Quality filters sent with every browse query (the game's own defaults:
 -- every quality on). Only names that exist in this client's enum are used.
 local QUALITY_FILTERS = { "PoorQuality", "CommonQuality", "UncommonQuality", "RareQuality",
                           "EpicQuality", "LegendaryQuality", "ArtifactQuality" }
 
+-- Level range: presets (rows of chips in the level popover) and a custom
+-- Min - Max pair. The range lives in S.lvMin / S.lvMax / S.lvMine for the
+-- session. Query fields minLevel / maxLevel: V-doc AuctionHouseBrowseQuery
+-- (AuctionHouseDocumentation.lua); 0 means no limit, as the game's own
+-- search bar sends it (Blizzard_AuctionHouseSearchBar.lua / AuctionHouseFrame.lua:818).
+local MAX_LEVEL = 60
+local DASH = "\226\128\147" -- en dash
 local LEVELS = {
-    { value = 0, label = "Any level" },
-    { value = 1, label = "Level 1-10", min = 1, max = 10 },
-    { value = 2, label = "Level 11-20", min = 11, max = 20 },
-    { value = 3, label = "Level 21-30", min = 21, max = 30 },
-    { value = 4, label = "Level 31-40", min = 31, max = 40 },
-    { value = 5, label = "Level 41-50", min = 41, max = 50 },
-    { value = 6, label = "Level 51-60", min = 51, max = 60 },
-    { value = 7, label = "Up to my level", mine = true },
+    { { label = "Any level" }, { label = "Up to my level", mine = true } },
+    { { label = "1" .. DASH .. "10", min = 1, max = 10 }, { label = "11" .. DASH .. "20", min = 11, max = 20 },
+      { label = "21" .. DASH .. "30", min = 21, max = 30 } },
+    { { label = "31" .. DASH .. "40", min = 31, max = 40 }, { label = "41" .. DASH .. "50", min = 41, max = 50 },
+      { label = "51" .. DASH .. "60", min = 51, max = 60 } },
 }
 
 ---------------------------------------------------------------------------
@@ -87,10 +99,18 @@ local S = {
     lookupHandle = nil,   -- queued listing search for the selection
     text = "",
     usable = false,
-    level = 0,            -- index into LEVELS
+    lvMin = nil,          -- level range: lowest required level (nil = no limit)
+    lvMax = nil,          -- ...highest (nil = no limit)
+    lvMine = false,       -- "Up to my level"
+    reqAsked = {},        -- itemIDs whose item data we asked for (Lvl column), once per session
+    reqPending = {},      -- ...still waiting for an answer
+    reqHooked = false,    -- the item data events are registered
     category = nil,       -- { label, filters, implicit } or nil for all
     deals = false,
     sortKey = nil, sortAsc = true,
+    prevSortKey = nil, prevSortAsc = true, -- the sort before the current one (Lvl hiding falls back to it)
+    lvlShown = true,      -- the Lvl column fits (fitLvl)
+    listRows = {},        -- every list row built (to re-place their columns)
     sel = nil,            -- selected row
     listings = nil,       -- listings of the selected item (items or commodities)
     listingsFull = true,
@@ -200,6 +220,56 @@ end
 -- Rows from browse results
 ---------------------------------------------------------------------------
 
+local updateList, updateDetail, updateBuy, applyView -- forward
+local fitLvl -- forward (the Lvl column, below)
+
+-- Required level for the Lvl column: itemMinLevel, the 5th return of
+-- C_Item.GetItemInfo (V-doc ItemDocumentation.lua GetItemInfo). 0 means no
+-- requirement. nil while the item is not cached.
+local function readReq(r)
+    local ok, name, _, _, _, minLevel = pcall(C_Item.GetItemInfo, r.itemID)
+    if not ok or not name or ns.IsSecret(minLevel) or type(minLevel) ~= "number" then return false end
+    r.req = minLevel
+    return true
+end
+
+-- Item data arrived (GET_ITEM_INFO_RECEIVED / ITEM_DATA_LOAD_RESULT, V-doc
+-- ItemDocumentation.lua, payload itemID, success): re-read the levels once
+-- the answers settle. The events stay registered only while we wait.
+local onReqInfo
+local function refreshReq()
+    for _, r in ipairs(S.rows) do
+        if r.req == nil then readReq(r) end
+    end
+    if S.sel and S.sel.req == nil then readReq(S.sel) end
+    if S.sortKey == "lvl" then applyView() end
+    if updateList then updateList() end
+end
+onReqInfo = function(_, itemID, success)
+    if not itemID or not S.reqPending[itemID] then return end
+    S.reqPending[itemID] = nil
+    if not next(S.reqPending) and S.reqHooked then
+        S.reqHooked = false
+        ns.Off("GET_ITEM_INFO_RECEIVED", onReqInfo)
+        ns.Off("ITEM_DATA_LOAD_RESULT", onReqInfo)
+    end
+    if success == false then return end -- bad or removed id: stays "-"
+    ns.Debounce("browse req level", 0.3, refreshReq, "browse req level")
+end
+
+-- Asks the client for an item's data, once per session per item.
+local function wantReq(itemID)
+    if not itemID or S.reqAsked[itemID] then return end
+    S.reqAsked[itemID] = true
+    S.reqPending[itemID] = true
+    if not S.reqHooked then
+        S.reqHooked = true
+        ns.On("GET_ITEM_INFO_RECEIVED", onReqInfo, "browse req level")
+        ns.On("ITEM_DATA_LOAD_RESULT", onReqInfo, "browse req level")
+    end
+    if C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, itemID) end
+end
+
 -- Fills name, quality, icon, kind, usual price and % from the caches.
 local function fillRow(r)
     local info = C_AuctionHouse.GetItemKeyInfo(r.key)
@@ -222,6 +292,7 @@ local function fillRow(r)
     r.unitOK = (r.isCommodity or r.isEquipment or r.stack == 1) and true or false
     r.usual = call(Prices, "GetUsual", r.itemID)
     r.pct = r.unitOK and pctOf(r.min, r.usual) or nil
+    if r.req == nil and not readReq(r) then wantReq(r.itemID) end
 end
 
 local function makeRow(info)
@@ -235,13 +306,15 @@ end
 
 local SORTERS = {
     name = function(r) return r.name end,
+    -- No requirement (0) sorts as the lowest level; not yet known sorts last.
+    lvl = function(r) return r.req end,
     listed = function(r) return r.qty end,
     lowest = function(r) return r.min end,
     usual = function(r) return r.usual end,
     pct = function(r) return r.pct end,
 }
 
-local function applyView()
+applyView = function()
     local shown = {}
     for _, r in ipairs(S.rows) do
         if not S.deals or (r.pct and r.usual and r.min < r.usual * DEAL) then
@@ -275,8 +348,6 @@ local function recordRows(rows)
     end
     call(Prices, "EndBatch")
 end
-
-local updateList, updateDetail, updateBuy -- forward
 
 local function rebuildRows(fresh)
     local rows, byKey = {}, {}
@@ -336,12 +407,15 @@ local function buildQuery()
     end
     local q = { searchString = S.text or "", sorts = sortsByPrice(), filters = filters,
                 itemClassFilters = classFilters }
-    local lv = LEVELS[S.level + 1]
-    if lv and lv.mine then
+    if S.lvMine then
         local mine = UnitLevel("player")
         if mine and not ns.IsSecret(mine) then q.minLevel, q.maxLevel = 0, mine end
-    elseif lv and lv.min then
-        q.minLevel, q.maxLevel = lv.min, lv.max
+    elseif S.lvMin or S.lvMax then
+        -- A minimum of 1 sends no lower bound, so items with no level
+        -- requirement (thread, cloth, reagents) still show in "1-10".
+        local lo = S.lvMin or 0
+        if lo <= 1 then lo = 0 end
+        q.minLevel, q.maxLevel = lo, S.lvMax or 0
     end
     return q
 end
@@ -364,6 +438,7 @@ function Browse.Search(text)
     S.searchHandle = send(function()
         if not isOpen() then return end
         S.sent = true
+        S.freshSearch = true -- the next full results answer this search
         C_AuctionHouse.SendBrowseQuery(query)
     end, "browse search")
 end
@@ -749,6 +824,11 @@ local function onBrowseResults(event, added)
     else
         S.raw = C_AuctionHouse.GetBrowseResults() or {}
         rebuildRows(true)
+        -- A new search of ours: keep the selection only if it is in the new
+        -- results. A refresh (e.g. after a buy took the last listing) keeps it.
+        local fresh = S.freshSearch
+        S.freshSearch = false
+        if fresh and S.sel and not S.byKey[S.sel.ks] then Browse.ClearSelection() end
     end
     if updateList then updateList() end
 end
@@ -922,6 +1002,12 @@ end, "browse ah error")
 
 function Browse.Select(r)
     if S.sel and r and S.sel.ks == r.ks then return end
+    -- A buy or quote answer still needs the current selection: keep it and
+    -- put the list highlight back on it.
+    if S.sel and (B.stage == "buying" or B.stage == "quoting") then
+        if S.list then S.list:SetSelected(S.sel) end
+        return
+    end
     resetBuy()
     S.sel = r
     S.listings, S.target, S.listingsFull = nil, nil, true
@@ -929,6 +1015,23 @@ function Browse.Select(r)
     S.qty = 1
     if r then lookupListings() end
     if updateDetail then updateDetail() end
+end
+
+-- Empties the detail pane (the close button, a cleared search box, or a new
+-- search without the selected item). Never while a buy or quote request is
+-- out: its answer still needs the selection. Returns true if cleared.
+function Browse.ClearSelection()
+    if not S.sel then return true end
+    if B.stage == "buying" or B.stage == "quoting" then return false end
+    cancelHandle(S.lookupHandle)
+    S.lookupHandle = nil
+    if S.lookupTimer then S.lookupTimer:Cancel() end
+    S.lookupTimer = nil
+    S.lookup = false
+    Browse.Select(nil)
+    if S.list then S.list:SetSelected(nil) end
+    if updateBuy then updateBuy() end -- the shopping panel's Buy next follows
+    return true
 end
 
 ---------------------------------------------------------------------------
@@ -1108,22 +1211,213 @@ local function stat(parent, label)
     return f
 end
 
-local function levelLabel()
-    local lv = LEVELS[S.level + 1]
-    return lv and lv.label or "Any level"
+---------------------------------------------------------------------------
+-- Level range popover: preset chips, a custom Min - Max pair, Clear.
+-- Built on first open; closes on a pick, Apply / Enter, Clear, a click
+-- outside, or when the Level chip hides. The range is kept for the session.
+---------------------------------------------------------------------------
+
+local LP -- the popover frame
+
+local function levelActive()
+    return S.lvMine or S.lvMin ~= nil or S.lvMax ~= nil
 end
 
-local function openLevelMenu(chip)
-    local items = {}
-    for i, lv in ipairs(LEVELS) do
-        items[i] = { value = lv.value, label = lv.label, checked = (lv.value == S.level) }
+local function levelLabel()
+    if S.lvMine then return "Up to my level" end
+    local lo, hi = S.lvMin, S.lvMax
+    if lo and hi then
+        if lo == hi then return "Level " .. lo end
+        return "Level " .. lo .. DASH .. hi
+    elseif lo then
+        return "Level " .. lo .. "+"
+    elseif hi then
+        return "Up to level " .. hi
     end
-    UI.OpenPopover(chip, items, function(value)
-        S.level = value or 0
-        chip:SetLabel(levelLabel())
-        chip:SetOn(S.level ~= 0)
-        researchIfActive()
-    end, { width = 160 })
+    return "Any level"
+end
+
+local function presetMatches(p)
+    if p.mine then return S.lvMine and true or false end
+    return not S.lvMine and S.lvMin == p.min and S.lvMax == p.max
+end
+
+-- Chip label, preset chips and the two boxes follow the current range.
+local function syncLevel()
+    if S.levelChip then
+        S.levelChip:SetLabel(levelLabel())
+        S.levelChip:SetOn(levelActive())
+    end
+    if LP then
+        for _, c in ipairs(LP.esChips) do c:SetOn(presetMatches(c.esPreset)) end
+        LP.esMin:SetText(S.lvMin and tostring(S.lvMin) or "")
+        LP.esMax:SetText(S.lvMax and tostring(S.lvMax) or "")
+    end
+end
+
+local function closeLevelPop()
+    if not LP or not LP:IsShown() then return end
+    LP.esMin:ClearFocus()
+    LP.esMax:ClearFocus()
+    LP:Hide()
+    LP.esCatcher:Hide()
+end
+
+-- Sets the range, closes the popover and re-runs the search if it changed.
+local function setLevel(lo, hi, mine)
+    mine = mine and true or false
+    local same = (S.lvMin == lo and S.lvMax == hi and S.lvMine == mine)
+    S.lvMin, S.lvMax, S.lvMine = lo, hi, mine
+    -- Kept across sessions (settings.ah.level); restored when the page builds.
+    if not same then Data.Set("ah.level", { min = lo, max = hi, mine = mine }) end
+    syncLevel()
+    closeLevelPop()
+    if not same then researchIfActive() end
+end
+
+-- A box's level, clamped to 1..MAX_LEVEL; nil when empty (no limit).
+local function readLevelBox(box)
+    local n = tonumber(box:GetText() or "")
+    if not n then return nil end
+    return math.max(1, math.min(MAX_LEVEL, math.floor(n)))
+end
+
+-- The saved range (settings.ah.level), checked: numbers in 1..MAX_LEVEL, low
+-- before high. Restored once, when the page builds.
+local function restoreLevel()
+    local saved = Data.Get("ah.level")
+    if type(saved) ~= "table" then return end
+    local function lvl(v)
+        if type(v) ~= "number" then return nil end
+        return math.max(1, math.min(MAX_LEVEL, math.floor(v)))
+    end
+    local lo, hi = lvl(saved.min), lvl(saved.max)
+    if lo and hi and lo > hi then lo, hi = hi, lo end
+    S.lvMine = saved.mine == true
+    if S.lvMine then lo, hi = nil, nil end
+    S.lvMin, S.lvMax = lo, hi
+end
+
+local function applyCustom()
+    if not LP then return end
+    local lo, hi = readLevelBox(LP.esMin), readLevelBox(LP.esMax)
+    if lo and hi and lo > hi then lo, hi = hi, lo end
+    setLevel(lo, hi, false)
+end
+
+local function buildLevelPop()
+    -- A full-screen catcher closes the popover on any click outside it.
+    local catcher = CreateFrame("Button", nil, UIParent)
+    catcher:SetAllPoints(UIParent)
+    catcher:SetFrameStrata("FULLSCREEN_DIALOG")
+    catcher:RegisterForClicks("AnyUp")
+    catcher:Hide()
+    UI.Script(catcher, "OnClick", function() closeLevelPop() end, "browse level catcher")
+
+    local f = UI.Panel(UIParent, { bg = "raised", border = "border" })
+    f:SetFrameStrata("FULLSCREEN_DIALOG")
+    f:SetFrameLevel(catcher:GetFrameLevel() + 10)
+    f:SetClampedToScreen(true)
+    f:EnableMouse(true)
+    f:Hide()
+    f.esCatcher = catcher
+
+    f.esTitle = UI.Label(f, "Level range")
+    f.esClear = UI.Button(f, "Clear", function() setLevel(nil, nil, false) end,
+        { kind = "ghost", height = 22, tooltip = "Clear", tooltipBody = "Search every level again." })
+
+    f.esChips, f.esRows = {}, {}
+    for i, row in ipairs(LEVELS) do
+        f.esRows[i] = {}
+        for j, p in ipairs(row) do
+            local c = UI.Chip(f, p.label, function() setLevel(p.min, p.max, p.mine) end)
+            c.esPreset = p
+            f.esChips[#f.esChips + 1] = c
+            f.esRows[i][j] = c
+        end
+    end
+
+    f.esCustom = UI.Label(f, "Custom range")
+    local tip = "From 1 to " .. MAX_LEVEL .. ". Leave a box empty for no limit. Press Enter to apply."
+    f.esMin = UI.Input(f, { width = 54, numeric = true, maxLetters = 2, placeholder = "Min",
+        onEnter = function() applyCustom() end })
+    f.esMax = UI.Input(f, { width = 54, numeric = true, maxLetters = 2, placeholder = "Max",
+        onEnter = function() applyCustom() end })
+    UI.AttachTooltip(f.esMin, "Lowest level", tip)
+    UI.AttachTooltip(f.esMax, "Highest level", tip)
+    UI.Script(f.esMin, "OnTabPressed", function() f.esMax:SetFocus() end, "browse level tab")
+    UI.Script(f.esMax, "OnTabPressed", function() f.esMin:SetFocus() end, "browse level tab")
+    f.esDash = UI.Text(f, "body", "textDim", { text = DASH })
+    f.esApply = UI.Button(f, "Apply", function() applyCustom() end,
+        { tooltip = "Apply", tooltipBody = "Search this level range." })
+    return f
+end
+
+-- Lays the popover out from the current theme sizes (chips size to their text).
+local function layoutLevelPop(f)
+    local PAD, GAP = 12, 6
+    local ch = Theme.tokens and Theme.tokens.controlHeight or 24
+    local y = 10
+    f.esClear:ClearAllPoints()
+    f.esClear:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -y)
+    f.esTitle:ClearAllPoints()
+    f.esTitle:SetPoint("LEFT", f, "TOPLEFT", PAD, -(y + 11))
+    y = y + 22 + 8
+    local widest = 0
+    for _, row in ipairs(f.esRows) do
+        local w = 0
+        for j, c in ipairs(row) do
+            c:ClearAllPoints()
+            if j == 1 then
+                c:SetPoint("TOPLEFT", f, "TOPLEFT", PAD, -y)
+            else
+                c:SetPoint("LEFT", row[j - 1], "RIGHT", GAP, 0)
+                w = w + GAP
+            end
+            w = w + (c:GetWidth() or 0)
+        end
+        widest = math.max(widest, w)
+        y = y + ch + GAP
+    end
+    y = y + 6
+    f.esCustom:ClearAllPoints()
+    f.esCustom:SetPoint("TOPLEFT", f, "TOPLEFT", PAD, -y)
+    y = y + math.max(12, math.ceil(f.esCustom:GetStringHeight() or 12)) + 6
+    f.esMin:ClearAllPoints()
+    f.esMin:SetPoint("TOPLEFT", f, "TOPLEFT", PAD, -y)
+    f.esDash:ClearAllPoints()
+    f.esDash:SetPoint("LEFT", f.esMin, "RIGHT", 6, 0)
+    f.esMax:ClearAllPoints()
+    f.esMax:SetPoint("LEFT", f.esDash, "RIGHT", 6, 0)
+    local ih = f.esMin:GetHeight() or (ch + 2)
+    f.esApply:SetHeight(ih)
+    f.esApply:ClearAllPoints()
+    f.esApply:SetPoint("TOPRIGHT", f, "TOPRIGHT", -PAD, -y)
+    y = y + ih + PAD
+    local inputs = f.esMin:GetWidth() + f.esMax:GetWidth() + 12
+        + (f.esDash:GetUnboundedStringWidth() or 8) + 12 + (f.esApply:GetWidth() or 60)
+    f:SetWidth(math.ceil(math.max(widest, inputs, 180)) + PAD * 2)
+    f:SetHeight(y)
+end
+
+-- Opens the popover under the Level chip, or closes it if open.
+local function toggleLevelPop(chip)
+    if LP and LP:IsShown() then
+        closeLevelPop()
+        return
+    end
+    UI.ClosePopover()
+    if not LP then LP = buildLevelPop() end
+    syncLevel()
+    layoutLevelPop(LP)
+    LP:ClearAllPoints()
+    LP:SetPoint("TOPRIGHT", chip, "BOTTOMRIGHT", 0, -4)
+    if not chip.esLevelPopHooked then
+        chip.esLevelPopHooked = true
+        ns.HookScript(chip, "OnHide", function() closeLevelPop() end, "browse level popover anchor hide")
+    end
+    LP.esCatcher:Show()
+    LP:Show()
 end
 
 local function openCategoryMenu(chip)
@@ -1142,8 +1436,67 @@ local function openCategoryMenu(chip)
     end, { width = 200 }) -- rows: as many as fit on screen (the popover's default)
 end
 
+---------------------------------------------------------------------------
+-- The Lvl column hides when the list is too narrow for it
+---------------------------------------------------------------------------
+
+-- Header label width as UI.HeaderRow counts it (text, plus the sort arrow).
+local function labelW(col)
+    local cell = S.header and S.header.esCells[col.key]
+    local tw = cell and cell.esText:GetUnboundedStringWidth() or 0
+    if tw <= 0 then return 0 end
+    return math.ceil(tw + 2 + (col.sortable and 13 or 0))
+end
+
+-- True when Item keeps its minWidth with Lvl shown and every price column
+-- shrunk as far as the column system lets it (its minWidth or its label).
+local function lvlFits()
+    local header = S.header
+    local width = header and header:GetWidth() or 0
+    if width <= 0 then return S.lvlShown end   -- not laid out yet: keep as is
+    local used = (COLUMN_OPTS.padLeft or 10) + (COLUMN_OPTS.padRight or 10) + (header.esExtraRight or 0)
+        + (COLUMN_OPTS.gap or 10) * (#COLUMNS - 1)
+    local itemMin = 0
+    for _, col in ipairs(COLUMNS) do
+        local lw = labelW(col)
+        if col.width == "fill" then
+            itemMin = math.max(col.minWidth or 0, lw)
+        else
+            local w = math.max(col.width, lw)
+            used = used + math.max(math.min(col.minWidth or w, w), lw)
+        end
+    end
+    return width - used >= itemMin
+end
+
+-- Shows or hides Lvl (header and rows) through the column tables; a Lvl
+-- sort falls back to the sort before it (or the default) when it hides.
+function fitLvl()
+    if not S.header then return end
+    local show = lvlFits() and true or false
+    if show == S.lvlShown then return end
+    S.lvlShown = show
+    local cols = show and COLUMNS or COLUMNS_NO_LVL
+    UI.PlaceColumns(S.header, cols, S.header.esCells, COLUMN_OPTS)
+    S.header.esCells.lvl:SetShown(show)
+    for _, row in ipairs(S.listRows) do
+        UI.PlaceColumns(row, cols, row.esCells, COLUMN_OPTS)
+        row.esCells.lvl:SetShown(show)
+    end
+    if not show and S.sortKey == "lvl" then
+        local key, asc = S.prevSortKey, S.prevSortAsc
+        if key == "lvl" then key, asc = nil, true end
+        S.sortKey, S.sortAsc = key, (asc ~= false)
+        S.prevSortKey, S.prevSortAsc = nil, true
+        S.header:SetSort(S.sortKey, S.sortAsc)
+        applyView()
+        updateList()
+    end
+end
+
 local function buildList(card)
     local header = UI.HeaderRow(card, COLUMNS, function(key, asc)
+        if key ~= S.sortKey then S.prevSortKey, S.prevSortAsc = S.sortKey, S.sortAsc end
         S.sortKey, S.sortAsc = key, asc
         applyView()
         updateList()
@@ -1184,12 +1537,15 @@ local function buildList(card)
             row.esKind:SetPoint("RIGHT", cell, "RIGHT", 0, 0)
             row.esCells = {
                 name = cell,
+                lvl = UI.Text(row, "number", "text2"),
                 listed = UI.Text(row, "number", "text2"),
                 lowest = UI.Money(row, "number", "text"),
                 usual = UI.Money(row, "number", "textDim"),
                 pct = UI.Pill(row, "-", "neutral"),
             }
-            UI.PlaceColumns(row, COLUMNS, row.esCells, COLUMN_OPTS)
+            UI.PlaceColumns(row, S.lvlShown and COLUMNS or COLUMNS_NO_LVL, row.esCells, COLUMN_OPTS)
+            row.esCells.lvl:SetShown(S.lvlShown)
+            S.listRows[#S.listRows + 1] = row
         end,
         updateRow = function(row, r)
             row.esIcon:SetItem(r.icon, r.quality)
@@ -1206,6 +1562,8 @@ local function buildList(card)
                 local sub = r.subType
                 row.esKind:SetText((sub and sub ~= "") and sub or (r.isCommodity and "stackable" or "single listing"))
             end
+            -- Unknown (not cached yet) and no requirement (0) both show "-".
+            row.esCells.lvl:SetText((r.req and r.req > 0) and tostring(r.req) or "-")
             row.esCells.listed:SetText(count(r.qty))
             row.esCells.lowest:SetMoney(r.min)
             row.esCells.usual:SetMoney(r.usual)
@@ -1233,14 +1591,28 @@ local function buildList(card)
     list:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, 0)
     list:SetPoint("BOTTOMRIGHT", footer, "TOPRIGHT", 0, 0)
     S.header, S.list = header, list
+    -- Lvl shows only while the Item column keeps its minWidth beside it.
+    ns.HookScript(header, "OnSizeChanged", function() fitLvl() end, "browse lvl column size")
+    -- The bar also comes and goes on a height change, with no updateList;
+    -- the header's inset is set just after the bar shows, so wait a frame.
+    if list.esBar then
+        local function barMoved() ns.After(0, fitLvl, "browse lvl column bar") end
+        ns.HookScript(list.esBar, "OnShow", barMoved, "browse lvl column bar")
+        ns.HookScript(list.esBar, "OnHide", barMoved, "browse lvl column bar")
+    end
+    fitLvl()
 end
 
 local function buildDetail(pane)
     d.pane = pane
-    d.empty = UI.Text(pane, "body", "textDim", { justify = "CENTER", wrap = true,
-        text = "Pick an item to see its price history and buy it." })
-    d.empty:SetPoint("LEFT", pane, "LEFT", 20, 0)
-    d.empty:SetPoint("RIGHT", pane, "RIGHT", -20, 0)
+    -- Empty state: the faded emblem and one line (no title), sized to the pane.
+    d.empty = UI.Empty(pane, "", "Pick an item to see its prices and buy it.")
+    d.empty:SetSize(DETAIL_WIDTH - 40, 110)
+    d.empty:SetPoint("CENTER", pane, "CENTER", 0, 0)
+    d.empty.esTitle:Hide()
+    d.empty.esText:SetWidth(DETAIL_WIDTH - 40)
+    d.empty.esText:ClearAllPoints()
+    d.empty.esText:SetPoint("TOP", d.empty.esEmblem, "BOTTOM", 0, -12)
 
     local body = CreateFrame("Frame", nil, pane)
     body:SetAllPoints()
@@ -1250,7 +1622,10 @@ local function buildDetail(pane)
     d.icon:SetPoint("TOPLEFT", body, "TOPLEFT", 12, -12)
     d.refresh = UI.Button(body, "Refresh", function() lookupListings(); updateBuy() end,
         { kind = "ghost", height = 22, tooltip = "Refresh", tooltipBody = "Look up this item's listings again." })
-    d.refresh:SetPoint("TOPRIGHT", body, "TOPRIGHT", -6, -8)
+    d.close = UI.IconButton(body, "close", "Clear selection", function() Browse.ClearSelection() end,
+        { glyph = true, size = 22, iconSize = 10, desc = "Empty this panel. The item stays in the results." })
+    d.close:SetPoint("TOPRIGHT", body, "TOPRIGHT", -6, -8)
+    d.refresh:SetPoint("RIGHT", d.close, "LEFT", -2, 0)
     d.name = UI.Text(body, "head", "text")
     d.name:SetPoint("TOPLEFT", d.icon, "TOPRIGHT", 10, -1)
     d.name:SetPoint("RIGHT", d.refresh, "LEFT", -4, 0)
@@ -1384,10 +1759,13 @@ local function build(parent, page)
     end, { tooltip = "Category", tooltipBody = "Search one part of the auction house." })
     category:SetPoint("TOPRIGHT", parent, "TOPRIGHT", 0, -1)
     local level = UI.Chip(parent, levelLabel(), function(self)
-        self:SetOn(S.level ~= 0)
-        openLevelMenu(self)
-    end, { tooltip = "Level range", tooltipBody = "Only items you can use at these levels." })
+        self:SetOn(levelActive())
+        toggleLevelPop(self)
+    end, { tooltip = "Level range", tooltipBody = "Only items you can use at these levels. Pick a range or type your own." })
     level:SetPoint("RIGHT", category, "LEFT", -6, 0)
+    S.levelChip = level
+    restoreLevel()
+    syncLevel()
     local usable = UI.Chip(parent, "Usable by me", function(_, on)
         S.usable = on
         researchIfActive()
@@ -1410,8 +1788,12 @@ local function build(parent, page)
         placeholder = "Search items, or shift-click any item link",
         onEnter = function(text) Browse.Search(text) end,
         onChange = function(text, userInput)
-            -- The clear button empties the box: forget the text too.
-            if userInput and text == "" then S.text = "" end
+            -- The clear button empties the box: forget the text and the
+            -- selected item too.
+            if userInput and text == "" then
+                S.text = ""
+                Browse.ClearSelection()
+            end
         end,
     })
     search:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
@@ -1597,7 +1979,10 @@ updateList = function()
         list:SetEmpty("No results", "Try a shorter name, or clear the filters.")
     end
     list:SetItems(S.shown)
-    if S.sel then list:SetSelected(S.sel) end
+    list:SetSelected(S.sel)
+    -- The scroll bar may have come or gone, moving the header's columns
+    -- (esExtraRight) without resizing it: check Lvl still fits.
+    fitLvl()
 
     local full = true
     if isOpen() and S.sent then full = C_AuctionHouse.HasFullBrowseResults() end
@@ -1623,6 +2008,8 @@ local function paintBuy()
     if not r then return end
     local open = isOpen()
     d.refresh:SetEnabled(open and not S.lookup)
+    -- A buy or quote request in flight still needs the selection.
+    d.close:SetEnabled(B.stage ~= "buying" and B.stage ~= "quoting")
 
     if r.isCommodity then
         local maxQty = math.max(1, availableUnits())
@@ -1796,6 +2183,7 @@ if Window.RegisterPage then
             -- A quote is only good while you look at it.
             if B.stage == "quoting" or B.stage == "quoted" then resetBuy() end
             UI.ClosePopover()
+            closeLevelPop()
         end,
     })
 end
@@ -1820,6 +2208,9 @@ ns.Listen("AHClosed", function()
     updateList()
     updateDetail()
 end, "browse ah closed")
+
+-- Header labels change width with the font: the Lvl column re-checks its room.
+ns.Listen("ThemeChanged", function() ns.After(0, fitLvl, "browse lvl column theme") end, "browse lvl column theme")
 
 ns.Listen("PricesUpdated", function()
     if not S.list or #S.rows == 0 then return end

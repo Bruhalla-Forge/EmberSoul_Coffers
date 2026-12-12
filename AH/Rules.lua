@@ -10,6 +10,7 @@
 --     pct,           -- 0-50, used when mode = "pct"
 --     amt,           -- copper, used when mode = "amt"
 --     floor,         -- "none" | "usual" (floorPct % of usual) | "fixed" (floorFixed) | "cost" (crafting cost + floorPct %)
+--                    -- | "vendor" (what a vendor pays, grossed up for the AH cut)
 --     floorPct,      -- 0-200 (% of usual) or, for "cost", 0-500 % over the crafting cost
 --     floorFixed,    -- copper, used when floor = "fixed"
 --     below,         -- "hold" (keep it in the bags) | "floor" (post at the floor)
@@ -17,9 +18,12 @@
 --     dur,           -- 1-3, the auction duration index (luaIndex, as PostItem takes it)
 --   }
 --   db.ruleGroups = { { name, ruleID, items = { itemID, ... } }, ... }
+--   db.ruleDefaults = { default = ruleID | false, byClass = { [classKey] = ruleID } }
 --
--- Items belong to at most one group; an item in no group uses its usual price.
--- Nothing here touches the Auction House. Prices are integer copper.
+-- Items belong to at most one group (their own rule). An item's effective
+-- rule is its own rule, else its item type's rule (byClass, keyed by the
+-- CATEGORIES keys below), else the default rule, else none (the usual
+-- price). Nothing here touches the Auction House. Prices are integer copper.
 
 local ADDON, ns = ...
 local Data = ns.Data
@@ -94,7 +98,8 @@ function Rules.Normalize(r)
         end
     end
     if out.mode ~= "pct" and out.mode ~= "amt" and out.mode ~= "match" then out.mode = "pct" end
-    if out.floor ~= "none" and out.floor ~= "usual" and out.floor ~= "fixed" and out.floor ~= "cost" then out.floor = "none" end
+    if out.floor ~= "none" and out.floor ~= "usual" and out.floor ~= "fixed" and out.floor ~= "cost"
+        and out.floor ~= "vendor" then out.floor = "none" end
     if out.below ~= "hold" and out.below ~= "floor" then out.below = "hold" end
     if out.empty ~= "usual" and out.empty ~= "usual120" then out.empty = "usual" end
     out.pct = floor(clamp(out.pct, 0, 50))
@@ -201,9 +206,23 @@ end
 -- The engine
 ---------------------------------------------------------------------------
 
+-- The AH cut in percent (Settings: measured, or the 5% estimate).
+local function cutPct()
+    local p = tonumber(Data.Get and Data.Get("ahCutPct")) or 5
+    return max(0, min(90, p))
+end
+Rules.CutPct = cutPct
+
+-- What you receive for `total` copper of sales after the AH cut.
+function Rules.AfterCut(total)
+    if not total then return nil end
+    return total - floor(total * cutPct() / 100)
+end
+
 -- Floor in copper: 0 = no floor, nil = cannot be worked out (no usual price,
--- or a crafting-cost floor with no cost known for the item).
-function Rules.FloorOf(r, usual, cost)
+-- a crafting-cost floor with no cost known for the item, or a vendor floor
+-- whose vendor price has not loaded). vendor = what a vendor pays for one.
+function Rules.FloorOf(r, usual, cost, vendor)
     if r.floor == "none" then return 0 end
     if r.floor == "usual" then
         if not usual then return nil end
@@ -217,12 +236,19 @@ function Rules.FloorOf(r, usual, cost)
         if not cost then return nil end
         return Rules.RoundPrice(ceil(cost * (100 + r.floorPct) / 100), "up")
     end
+    if r.floor == "vendor" then
+        if vendor == nil then return nil end
+        if vendor <= 0 then return 0 end -- no vendor price: nothing to stay above
+        -- The lowest price whose payout after the cut is at least the vendor price.
+        return Rules.RoundPrice(ceil(vendor * 100 / (100 - cutPct())), "up")
+    end
     return 0
 end
 
 -- info = { usual = copper|nil, lowest = copper|0|nil (0 = nobody else
 -- selling, nil = unknown), cost = copper|nil (crafting cost: the cost basis
--- of AH buys and crafts, else the recipe's reagent price; Cost.FloorCost) }.
+-- of AH buys and crafts, else the recipe's reagent price; Cost.FloorCost),
+-- vendor = copper|0|nil (what a vendor pays for one; 0 = can't be vendored) }.
 -- rule = a rule table or nil (no rule: the usual price).
 -- Returns { status = "ready"|"hold"|"check"|"none", price, base, floor,
 --           atFloor, hold, empty, noUsual, noFloorData, over }.
@@ -284,7 +310,7 @@ function Rules.Price(rule, info)
     end
     res.base = base
 
-    local fl = Rules.FloorOf(r, usual, info.cost)
+    local fl = Rules.FloorOf(r, usual, info.cost, info.vendor)
     if fl == nil then
         res.noFloorData = true
         fl = 0
@@ -328,6 +354,7 @@ end
 
 local function floorText(r)
     if r.floor == "cost" then return "crafting cost + " .. r.floorPct .. "%" end
+    if r.floor == "vendor" then return "what a vendor pays (after the cut)" end
     if r.floor == "usual" then
         if r.floorPct == 100 then return "the usual price" end
         return r.floorPct .. "% of the usual price"
@@ -409,6 +436,10 @@ function Rules.Why(rule, info, res)
             return "No crafting cost known yet for this item, so the floor can't be checked. It would post at " ..
                 plain(res.price) .. ". Take a look first."
         end
+        if r.floor == "vendor" then
+            return "The vendor price of this item hasn't loaded yet, so the floor can't be checked. It would post at " ..
+                plain(res.price) .. ". Take a look first."
+        end
         return "There is no usual price yet, so your floor can't be checked. Your rule would post at " ..
             plain(res.price) .. ". Take a look first."
     end
@@ -441,7 +472,7 @@ end
 function Rules.Example(rule, sample)
     local costFloor = type(rule) == "table" and rule.floor == "cost"
     if not sample or not (sample.usual or (sample.lowest and sample.lowest > 0)) then
-        sample = { usual = 120000, lowest = 100000, cost = 95000 }
+        sample = { usual = 120000, lowest = 100000, cost = 95000, vendor = 20000 }
     end
     local res = Rules.Price(rule, sample)
     local start
@@ -521,6 +552,145 @@ function Rules.RuleFor(itemID)
     return Rules.Normalize(r), g, gi
 end
 
+---------------------------------------------------------------------------
+-- Item types and the default rule. Keys are Enum.ItemClass values
+-- (ItemConstantsDocumentation.lua: Consumable 0, Container 1, Weapon 2,
+-- Gem 3, Armor 4, Projectile 6, Tradegoods 7, Recipe 9, Quiver 11,
+-- Miscellaneous 15). Quivers share the ammo key; every other class is
+-- Miscellaneous.
+---------------------------------------------------------------------------
+
+local CATEGORIES = {
+    { key = 2, name = "Weapons" },
+    { key = 4, name = "Armor" },
+    { key = 7, name = "Trade goods" },
+    { key = 0, name = "Consumables" },
+    { key = 9, name = "Recipes" },
+    { key = 3, name = "Gems" },
+    { key = 1, name = "Containers" },
+    { key = 6, name = "Quivers and ammo" },
+    { key = 15, name = "Miscellaneous" },
+}
+Rules.CATEGORIES = CATEGORIES
+local CAT_NAME = {}
+for _, c in ipairs(CATEGORIES) do CAT_NAME[c.key] = c.name end
+local CLASS_TO_CAT = { [0] = 0, [1] = 1, [2] = 2, [3] = 3, [4] = 4, [6] = 6, [7] = 7, [9] = 9, [11] = 6, [15] = 15 }
+local MISC = 15
+
+local catCache = {} -- itemID -> category key (item classes never change)
+
+-- The item-type key of an item (Miscellaneous when unknown).
+function Rules.CategoryOf(itemID)
+    if not itemID then return MISC end
+    local c = catCache[itemID]
+    if c then return c end
+    local ok, _, _, _, _, _, classID = pcall(C_Item.GetItemInfoInstant, itemID)
+    if not ok or ns.IsSecret(classID) or type(classID) ~= "number" then return MISC end
+    c = CLASS_TO_CAT[classID] or MISC
+    catCache[itemID] = c
+    return c
+end
+
+function Rules.CategoryName(key)
+    return CAT_NAME[key] or CAT_NAME[MISC]
+end
+
+local function defaults()
+    local d = db()
+    local rd = d and d.ruleDefaults
+    if type(rd) ~= "table" then return nil end
+    if type(rd.byClass) ~= "table" then rd.byClass = {} end
+    return rd
+end
+
+-- A rule id that still exists, or nil.
+local function liveID(id)
+    local d = db()
+    if type(id) ~= "string" or not d or type(d.rules) ~= "table" then return nil end
+    return d.rules[id] and id or nil
+end
+
+-- The default rule's id (nil = no default, or it is gone).
+function Rules.DefaultRuleID()
+    local rd = defaults()
+    return rd and liveID(rd.default) or nil
+end
+
+-- The rule id for an item type (nil = it uses the default).
+function Rules.CategoryRuleID(key)
+    local rd = defaults()
+    return rd and liveID(rd.byClass[key]) or nil
+end
+
+-- id = a rule id, or false / nil for no default.
+function Rules.SetDefault(id)
+    if not Rules.CanEdit() then return false end
+    local rd = defaults()
+    if not rd then return false end
+    rd.default = liveID(id) or false
+    invalidate()
+    return true
+end
+
+-- id = a rule id, or nil to use the default.
+function Rules.SetCategoryRule(key, id)
+    if not Rules.CanEdit() or not CAT_NAME[key] then return false end
+    local rd = defaults()
+    if not rd then return false end
+    rd.byClass[key] = liveID(id)
+    invalidate()
+    return true
+end
+
+-- First group index that holds rule id.
+function Rules.GroupOfRule(id)
+    if not id then return nil end
+    for gi, g in ipairs(Rules.Groups()) do
+        if g.ruleID == id then return gi end
+    end
+end
+
+-- What an item uses when it has no rule of its own:
+-- source ("category" | "default" | nil), ruleID, category key.
+function Rules.FallbackFor(itemID)
+    local cat = Rules.CategoryOf(itemID)
+    local id = Rules.CategoryRuleID(cat)
+    if id then return "category", id, cat end
+    id = Rules.DefaultRuleID()
+    if id then return "default", id, cat end
+    return nil, nil, cat
+end
+
+-- The effective rule of an item: its own, else its type's, else the default.
+-- Returns rule (normalized copy) or nil, source ("own" | "category" |
+-- "default" | nil), the group index holding that rule (or nil), category key.
+function Rules.Effective(itemID)
+    local r, g, gi = Rules.RuleFor(itemID)
+    if r then return r, "own", gi, Rules.CategoryOf(itemID) end
+    local src, id, cat = Rules.FallbackFor(itemID)
+    if not src then return nil, nil, nil, cat end
+    return Rules.Normalize(Rules.Get(id)), src, Rules.GroupOfRule(id), cat
+end
+
+-- Where a fallback comes from, in a few words: "default", "Armor".
+function Rules.SourceText(source, cat)
+    if source == "default" then return "default" end
+    if source == "category" then return Rules.CategoryName(cat) end
+    return nil
+end
+
+-- What a rule is used for besides its own items: "Default · Armor", or nil.
+function Rules.RolesText(id)
+    if not id then return nil end
+    local parts = {}
+    if Rules.DefaultRuleID() == id then parts[#parts + 1] = "Default" end
+    for _, c in ipairs(CATEGORIES) do
+        if Rules.CategoryRuleID(c.key) == id then parts[#parts + 1] = c.name end
+    end
+    if #parts == 0 then return nil end
+    return table.concat(parts, " · ")
+end
+
 local function newID(rules)
     local n = 1
     while rules["r" .. n] do n = n + 1 end
@@ -580,7 +750,18 @@ function Rules.DeleteGroup(gi)
     for _, other in ipairs(d.ruleGroups) do
         if other.ruleID == g.ruleID then used = true break end
     end
-    if not used and g.ruleID then d.rules[g.ruleID] = nil end
+    if not used and g.ruleID then
+        d.rules[g.ruleID] = nil
+        -- Nothing points at a deleted rule (its type falls back to the
+        -- default; a deleted default leaves no default).
+        local rd = defaults()
+        if rd then
+            if rd.default == g.ruleID then rd.default = false end
+            for k, id in pairs(rd.byClass) do
+                if id == g.ruleID then rd.byClass[k] = nil end
+            end
+        end
+    end
     invalidate()
     return true
 end
@@ -610,7 +791,160 @@ Data.AddKeepCheck(function(itemID)
     return Rules.GroupIndexOf(itemID) ~= nil
 end)
 
-ns.Listen("DataReady", function() groupOf = nil end, "rules data")
+-- Saved defaults for the default / item-type rules. Fills what is missing,
+-- never overwrites. The first time, the default is the ready-made "Match
+-- the market" rule: an existing group with exactly that rule, else a new
+-- (empty) group made from the template.
+local function fillDefaults(d)
+    if type(d) ~= "table" or type(d.rules) ~= "table" or type(d.ruleGroups) ~= "table" then return end
+    if type(d.ruleDefaults) ~= "table" then d.ruleDefaults = {} end
+    local rd = d.ruleDefaults
+    if type(rd.byClass) ~= "table" then rd.byClass = {} end
+    if rd.default ~= nil then return end
+    local id
+    for _, g in ipairs(d.ruleGroups) do
+        if type(g) == "table" and g.ruleID and d.rules[g.ruleID]
+            and Rules.MatchTemplate(d.rules[g.ruleID]) == "match" then
+            id = g.ruleID
+            break
+        end
+    end
+    if not id then
+        local t = Rules.GetTemplate("match")
+        local name = t and t.name or "Match the market"
+        for _, g in ipairs(d.ruleGroups) do
+            if type(g) == "table" and g.name == name then name = name .. " (default)" break end
+        end
+        id = newID(d.rules)
+        d.rules[id] = store(Rules.FromTemplate("match"), name)
+        d.ruleGroups[#d.ruleGroups + 1] = { name = name, ruleID = id, items = {} }
+    end
+    rd.default = id
+end
+
+ns.Listen("DataReady", function(d)
+    groupOf = nil
+    fillDefaults(d or db())
+end, "rules data")
+
+---------------------------------------------------------------------------
+-- Settings card "Selling": the default rule and one rule per item type.
+-- Rules.BuildSettingsCard(parent) -> card (a UI.Panel). The card follows
+-- Setup/Settings.lua's card shape (esHead, esRows with esH / esGap /
+-- esNeed, esHeight), so its placeRows / cardNeed can lay it out; on its own
+-- card:esLayout() places the rows and sets esHeight (and the height).
+-- Every built card stays in step with the saved rules (RulesChanged).
+---------------------------------------------------------------------------
+
+local SC_PAD_X, SC_PAD_Y, SC_TITLE_GAP, SC_ROW_GAP, SC_LABEL_W = 16, 14, 12, 8, 120
+local settingsCards = setmetatable({}, { __mode = "k" })
+
+-- Dropdown items: a first choice (value "") and every rule group.
+local function ruleChoices(firstLabel, firstTip)
+    local items = { { value = "", label = firstLabel, tooltip = firstTip } }
+    local seen = {}
+    for _, g in ipairs(Rules.Groups()) do
+        if g.ruleID and Rules.Get(g.ruleID) and not seen[g.ruleID] then
+            seen[g.ruleID] = true
+            items[#items + 1] = { value = g.ruleID, label = g.name, tooltip = Rules.Short(Rules.Get(g.ruleID)) }
+        end
+    end
+    return items
+end
+Rules.RuleChoices = ruleChoices
+
+local function syncCard(card)
+    if not card.esDefault then return end
+    local on = Rules.CanEdit()
+    card.esDefault:SetItems(ruleChoices("No default", "Items without a rule use their usual price."))
+    card.esDefault:SetValue(Rules.DefaultRuleID() or "")
+    card.esDefault:SetEnabled(on)
+    local defID = Rules.DefaultRuleID()
+    local defName
+    local gi = defID and Rules.GroupOfRule(defID)
+    if gi then defName = Rules.Groups()[gi].name end
+    local useDefault = defName and ("Use the default (" .. defName .. ")") or "Use the default (none)"
+    for key, dd in pairs(card.esCats) do
+        dd:SetItems(ruleChoices(useDefault, "Items of this type follow the default rule."))
+        dd:SetValue(Rules.CategoryRuleID(key) or "")
+        dd:SetEnabled(on)
+    end
+end
+
+function Rules.BuildSettingsCard(parent)
+    local UI = ns.UI
+    local card = UI.Panel(parent, { bg = "panel", border = "line" })
+    card.esHead = UI.Text(card, "head", "text", { text = "Selling" })
+    card.esHead:SetPoint("TOPLEFT", card, "TOPLEFT", SC_PAD_X, -SC_PAD_Y)
+    card.esRows = {}
+    card.esHeight = 1
+    card.esCats = {}
+
+    local function addRow(height, gap)
+        local r = CreateFrame("Frame", nil, card)
+        r:SetHeight(height)
+        r.esH = height
+        r.esGap = gap or SC_ROW_GAP
+        card.esRows[#card.esRows + 1] = r
+        return r
+    end
+
+    local intro = addRow(30, 10)
+    local introText = UI.Text(intro, "small", "textDim", { wrap = true, justifyV = "TOP",
+        text = "Items without a rule of their own use their type's rule, else the default." })
+    introText:SetPoint("TOPLEFT", intro, "TOPLEFT", 0, 0)
+    introText:SetPoint("BOTTOMRIGHT", intro, "BOTTOMRIGHT", 0, 0)
+    intro.esNeed = function() return 260 end
+
+    local function labelled(text, onPick)
+        local r = addRow(28)
+        local l = UI.Text(r, "small", "text2", { text = text })
+        l:SetPoint("LEFT", r, "LEFT", 0, 0)
+        l:SetPoint("RIGHT", r, "LEFT", SC_LABEL_W - 8, 0)
+        local dd = UI.Dropdown(r, {}, function(value) onPick(value) end, { width = 200 })
+        dd:SetPoint("LEFT", r, "LEFT", SC_LABEL_W, 0)
+        r.esNeed = function() return SC_LABEL_W + dd:GetWidth() end
+        return dd
+    end
+
+    card.esDefault = labelled("Default rule", function(value)
+        Rules.SetDefault(value ~= "" and value or false)
+    end)
+    for _, c in ipairs(CATEGORIES) do
+        local key = c.key
+        card.esCats[key] = labelled(c.name, function(value)
+            Rules.SetCategoryRule(key, value ~= "" and value or nil)
+        end)
+    end
+
+    -- Standalone layout (Settings.lua may place the rows itself instead).
+    function card:esLayout()
+        local headH = math.max(16, math.ceil(self.esHead:GetStringHeight() or 16))
+        local y = SC_PAD_Y + headH + SC_TITLE_GAP
+        local lastGap = 0
+        for _, r in ipairs(self.esRows) do
+            r:ClearAllPoints()
+            r:SetPoint("TOPLEFT", self, "TOPLEFT", SC_PAD_X, -y)
+            r:SetPoint("TOPRIGHT", self, "TOPRIGHT", -SC_PAD_X, -y)
+            y = y + r.esH + r.esGap
+            lastGap = r.esGap
+        end
+        self.esHeight = math.floor(y - lastGap + SC_PAD_Y + 0.5)
+        self:SetHeight(self.esHeight)
+        return self.esHeight
+    end
+    card:esLayout()
+
+    settingsCards[card] = true
+    syncCard(card)
+    return card
+end
+
+local function syncSettingsCards()
+    for card in pairs(settingsCards) do syncCard(card) end
+end
+ns.Listen("RulesChanged", syncSettingsCards, "rules settings card")
+ns.Listen("PlayerReady", syncSettingsCards, "rules settings card ready")
 
 ---------------------------------------------------------------------------
 -- Probe (read-only)
@@ -624,6 +958,12 @@ ns.Probe.Register("rules", function(add)
         nGroups = #d.ruleGroups
     end
     add("rules %d, groups %d", nRules, nGroups)
+    local defID = Rules.DefaultRuleID()
+    local nCat = 0
+    for _, c in ipairs(CATEGORIES) do
+        if Rules.CategoryRuleID(c.key) then nCat = nCat + 1 end
+    end
+    add("default rule: %s; item types with their own rule: %d", tostring(defID), nCat)
     add("durations: %s / %s / %s (T7)", Rules.DurationLabel(1), Rules.DurationLabel(2), Rules.DurationLabel(3))
     if C_AuctionHouse and C_AuctionHouse.SupportsCopperValues then
         add("SupportsCopperValues: %s (T7)", tostring(C_AuctionHouse.SupportsCopperValues()))

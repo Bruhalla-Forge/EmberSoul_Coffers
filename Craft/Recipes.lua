@@ -30,7 +30,10 @@
 --   * The shared view (ns.Craft.ViewChar / ViewProf / SetView / IsMe).
 --   * Tooltip line "Used in N of your recipes", prune keep-check, probe.
 --
--- Signals fired: RecipesUpdated(charKey, skillLineID|nil),
+-- Each saved profession also keeps scanSkill (its rank at the last scan)
+-- and needsRead (a recipe learned while closed), for Recipes.NeedsRead.
+-- Signals fired: RecipesScanned(skillLineID) (every saved scan),
+-- RecipesUpdated(charKey, skillLineID|nil),
 -- ProfessionOpened(skillLineID), ProfessionClosed(skillLineID),
 -- VendorPricesUpdated(), CraftCostsChanged(), CraftViewChanged(charKey, skillLineID).
 
@@ -133,6 +136,7 @@ local S = {
     lastCrafted = nil,     -- probe facts (T22)
     diffSeen = {},         -- relativeDifficulty values seen (T22)
     t23 = { qualities = 0, salvage = 0, operation = 0, concentration = 0 },
+    commits = 0,           -- scans saved this session (Takeover's quiet read)
 }
 
 local function isChanging()
@@ -251,6 +255,11 @@ local function refreshSkillBars()
                     p[k] = v
                     changed = true
                 end
+            end
+            -- The live, settled profession is re-scanned on every list update,
+            -- so a skill-up while it is open needs no read at the next login.
+            if e.id == S.live and S.ready and not S.foreign and p.scannedAt then
+                p.scanSkill = p.skill
             end
         else
             readAll = false
@@ -453,6 +462,12 @@ local function commit(line, rows, cats, merge)
         profs[line] = p
     end
     if not p.name then p.name = S.liveName end
+    -- The rank this scan saw, so a later rank change asks for a new read
+    -- (Takeover's quiet read); a recipe learned while closed is now in.
+    -- RecipesScanned fires last, after everything is saved.
+    p.scanSkill = p.skill
+    p.needsRead = nil
+    S.commits = S.commits + 1
     if merge then
         if type(p.recipes) ~= "table" then p.recipes = {} end
         if type(p.categories) ~= "table" then p.categories = {} end
@@ -461,6 +476,7 @@ local function commit(line, rows, cats, merge)
     else
         if sameScan(p, rows, cats) then
             p.scannedAt = time()
+            ns.Fire("RecipesScanned", line)
             return
         end
         p.recipes = rows
@@ -468,6 +484,7 @@ local function commit(line, rows, cats, merge)
     end
     p.scannedAt = time()
     ns.Fire("RecipesUpdated", Data.CharKey(), line)
+    ns.Fire("RecipesScanned", line)
 end
 
 local function startScan()
@@ -676,7 +693,11 @@ ns.On("NEW_RECIPE_LEARNED", function(_, recipeID)
     if type(p) ~= "table" or type(p.recipes) ~= "table" then return end
     if type(p.categories) ~= "table" then p.categories = {} end
     local row, isIn = readRecipe(recipeID, line, child, p.categories)
-    if not row or not isIn then return end
+    if not row or not isIn then
+        -- Not readable with the profession closed: the next quiet read gets it.
+        if not (S.ready and S.live == line) then p.needsRead = true end
+        return
+    end
     p.recipes[recipeID] = row
     ns.Fire("RecipesUpdated", Data.CharKey(), line)
 end, "recipes learned")
@@ -754,6 +775,28 @@ end
 
 function Recipes.ScanState()
     return S.state
+end
+
+-- A trade skill (any view) is open now.
+function Recipes.TradeSkillOpen()
+    return S.open and true or false
+end
+
+-- Scans saved this session.
+function Recipes.ScanCount()
+    return S.commits
+end
+
+-- Why this character's profession should be read again, or nil:
+-- "new" (never saved), "learned" (a recipe learned while it was closed),
+-- "rank" (its skill changed since the last read).
+function Recipes.NeedsRead(skillLineID)
+    local profs = myProfs(false)
+    local p = profs and profs[skillLineID]
+    if type(p) ~= "table" or not p.scannedAt then return "new" end
+    if p.needsRead then return "learned" end
+    if p.skill and p.scanSkill ~= p.skill then return "rank" end
+    return nil
 end
 
 -- True when recipeID belongs to this character's live, settled trade skill.
@@ -1582,9 +1625,10 @@ ns.Probe.Register("recipes", function(add)
         for line, p in pairs(profs) do
             if type(p) == "table" then
                 local n = countKeys(p.recipes)
-                add("saved %s [%s]: %s recipes, %s categories, scanned %s",
+                add("saved %s [%s]: %s recipes, %s categories, scanned %s, skill %s (at scan %s), read needed %s",
                     tostring(p.name), tostring(line), n, countKeys(p.categories),
-                    p.scannedAt and (tostring(time() - p.scannedAt) .. " s ago") or "never")
+                    p.scannedAt and (tostring(time() - p.scannedAt) .. " s ago") or "never",
+                    tostring(p.skill), tostring(p.scanSkill), tostring(Recipes.NeedsRead(line) or "no"))
                 if not sampleID and type(p.recipes) == "table" then sampleID = next(p.recipes) end
             end
         end

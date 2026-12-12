@@ -21,10 +21,12 @@
 --   * A watchdog ends a run that hears nothing (the game refused the cast).
 --
 -- The Craft next key button (EmberSoulCoffersCraftNextButton) is a hidden
--- SecureActionButtonTemplate button. When the next item needs another
--- profession, its attributes cast that profession's spell (set out of combat
--- through ns.Craft.Takeover.SetSpellAttributes); otherwise they are cleared
--- and our OnClick hook crafts. Visible Craft next buttons ask Takeover for a
+-- SecureActionButtonTemplate button with no attributes: our OnClick hook
+-- crafts, or, when the next item needs a profession that is not open, opens
+-- it with ns.Craft.Takeover.Open (C_TradeSkillUI.OpenTradeSkill). Only if
+-- that direct call failed this session (Takeover.DirectOpenBroken) do its
+-- attributes cast the profession's spell instead (set out of combat through
+-- Takeover.SetSpellAttributes), and visible Craft next buttons get Takeover's
 -- secure "Open <profession>" overlay in the same case.
 --
 -- API (contract 7.1-7.5): Queue.Add, Remove, SetCount, Clear, Get, Summary,
@@ -42,6 +44,7 @@ ns.Craft.Queue = ns.Craft.Queue or {}
 local Queue = ns.Craft.Queue
 
 local KEY_BUTTON = "EmberSoulCoffersCraftNextButton"
+local KEY_CONFIRM = "craft next key"   -- the key binding's two-press confirm key
 local MIDDOT = " \194\183 "
 local TIMES = " \195\151 "
 local ELLIPSIS = "\226\128\166"
@@ -700,25 +703,47 @@ function Queue.NextState()
     return computeNext()
 end
 
--- One press. Crafts only when the next item is ready; "open" is handled by
--- the secure overlay / key button. Returns ok, reasonText.
-function Queue.CraftNextClick(from)
+-- One press. Crafts when the next item is ready; "open" opens its profession
+-- (Takeover.Open, the direct call; in the secure fallback the overlay / key
+-- spell takes the press instead). While the Auction House is open, "open"
+-- asks twice (Takeover's confirm, keyed on the button, or KEY_CONFIRM for
+-- the key binding). Returns ok, reasonText.
+function Queue.CraftNextClick(from, button)
     local s = computeNext()
+    if s.kind == "open" and s.skillLineID and not isCombat() then
+        local key = button or (from == "key" and KEY_CONFIRM) or nil
+        local ok, why = call(TK(), "Open", s.skillLineID, nil, key)
+        if ok then return true end
+        return false, (type(why) == "string" and why ~= "") and why or s.label
+    end
     if s.kind ~= "ready" then return false, s.label end
     local target
     if s.enchant then target = Queue.GetTarget(s.recipeID) end
     return craft(s.recipeID, s.count, target, from or "click", s.entry)
 end
 
--- Key button attributes: the profession spell when "open", cleared otherwise.
+-- The key button's spell: only in the secure fallback, when "open". While
+-- the Auction House is open, only once the key's first press armed it.
+local function keySpell(state)
+    if not (state and state.kind == "open") then return nil end
+    if not call(TK(), "DirectOpenBroken") then return nil end
+    if call(TK(), "NeedsConfirm") and not call(TK(), "IsArmed", KEY_CONFIRM, state.skillLineID) then return nil end
+    return state.spellID
+end
+
+-- Armed by a first press (Auction House open) for this state's profession.
+local function armedFor(b, s)
+    return s and s.kind == "open" and call(TK(), "IsArmed", b, s.skillLineID) and true or false
+end
+
+-- Key button attributes: the profession spell in the fallback, cleared otherwise.
 local function applyKeyAttributes(state)
     if not keyButton then return end
-    local spellID = (state and state.kind == "open") and state.spellID or nil
+    local spellID = keySpell(state)
     if keyButton.esSpell == spellID then return end
     ns.AfterCombat(function()
         if not keyButton then return end
-        local s2 = nextState
-        local want = (s2 and s2.kind == "open") and s2.spellID or nil
+        local want = keySpell(nextState)
         local done = call(TK(), "SetSpellAttributes", keyButton, want)
         if done == nil then
             -- Takeover not loaded: set the same two attributes ourselves.
@@ -743,8 +768,15 @@ local function paintNext(b, s)
         b:SetKind("primary")
         b:Enable()
     elseif s.kind == "open" then
-        b:SetKind("normal")
-        b:SetEnabled(call(TK(), "CanOpen", s.skillLineID) ~= false and s.spellID ~= nil)
+        if armedFor(b, s) then
+            -- Pressed once with the Auction House open: the warning look.
+            b:SetLabel("Press again to open " .. profName(s.skillLineID))
+            b:SetKind("danger")
+        else
+            b:SetKind("normal")
+        end
+        -- CanOpen asks for the spell only in the secure fallback.
+        b:SetEnabled(call(TK(), "CanOpen", s.skillLineID) and true or false)
     else
         b:SetKind("normal")
         b:Disable()
@@ -807,8 +839,14 @@ local function createKeyButton()
     keyButton:SetAttribute("useOnKeyDown", false)   -- the secure action fires on release, like our hook
     keyButton:Hide()
     ns.HookScript(keyButton, "OnClick", function(self)
-        -- With a spell set, this press opens a profession (the secure part did it).
-        if self:GetAttribute("type") == "spell" then return end
+        -- With a spell set, this press opens a profession (the secure part did
+        -- it); a confirmed press (Auction House open) is now used.
+        if self:GetAttribute("type") == "spell" then
+            if nextState and call(TK(), "IsArmed", KEY_CONFIRM, nextState.skillLineID) then
+                call(TK(), "ClearConfirm")
+            end
+            return
+        end
         local ok, reason = Queue.CraftNextClick("key")
         if not ok and type(reason) == "string" and reason ~= "" then
             -- A key press gets no button to look at, so say why once per press.
@@ -845,13 +883,20 @@ local function nextTooltip(b)
     return s.label
 end
 
-local function nextTooltipBody()
+local function nextTooltipBody(b)
     local s = nextState or computeNext()
     local key = GetBindingKey("CLICK " .. KEY_BUTTON .. ":LeftButton")
     local keyLine = key and ("Key: " .. key .. ".") or "Bind a key in Key Bindings > EmberSoul Coffers."
     if s.kind == "ready" then
         return "One press crafts " .. s.count .. TIMES .. (s.name or "it") .. ". " .. keyLine
     elseif s.kind == "open" then
+        if armedFor(b, s) then
+            return call(TK(), "ConfirmText", s.skillLineID) .. " " .. keyLine
+        end
+        if call(TK(), "NeedsConfirm") then
+            return "This closes the auction house: press twice to open " .. profName(s.skillLineID)
+                .. "; the next press crafts. " .. keyLine
+        end
         return "This press opens " .. profName(s.skillLineID) .. "; the next press crafts. " .. keyLine
     elseif s.kind == "combat" then
         return "Crafting waits until the fight is over."
@@ -871,7 +916,9 @@ end
 function Queue.BuildNextButton(parent, opts)
     opts = opts or {}
     local b = UI.Button(parent, "Queue is empty", function(self)
-        Queue.CraftNextClick("click")   -- the craft call runs inside this click
+        -- The craft call runs inside this click. A first "open" press with the
+        -- Auction House open only asks; its line goes to the tooltip / label.
+        Queue.CraftNextClick("click", self)
     end, { height = opts.height })
     capWidth(b)
     b.esMaxW = opts.maxWidth
@@ -1098,6 +1145,19 @@ ns.Listen("ProfessionClosed", function()
     requestNext()
 end, "craft queue closed")
 ns.Listen("MarketChanged", function() cardsSoon() requestNext() end, "craft queue market")
+-- The direct open failed: the key's spell and the buttons' overlays take over.
+ns.Listen("ProfessionOpenFallback", function() refreshNext(true) end, "craft queue open fallback")
+-- Two presses while the Auction House is open: the armed look, the key's
+-- spell (fallback) and the tooltip follow the confirm and the AH.
+local function confirmChanged()
+    refreshNext(true)
+    for _, b in ipairs(nextButtons) do
+        if b:IsVisible() and GameTooltip:GetOwner() == b then ExecuteFrameScript(b, "OnEnter") end
+    end
+end
+ns.Listen("ProfessionOpenConfirm", confirmChanged, "craft queue open confirm")
+ns.Listen("AHOpened", confirmChanged, "craft queue ah opened")
+ns.Listen("AHClosed", confirmChanged, "craft queue ah closed")
 ns.Listen("ThemeChanged", cardsSoon, "craft queue theme")   -- chip widths follow the font
 
 ns.On("PLAYER_REGEN_DISABLED", function()

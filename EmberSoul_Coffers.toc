@@ -2,7 +2,7 @@
 ## Title: EmberSoul Coffers
 ## Notes: All-in-one gold addon: the Auction House in one window, prices in tooltips, sell rules, full scans, and crafting profit with a craft queue.
 ## Author: ExGadris
-## Version: 0.2.0
+## Version: 0.2.1
 ## IconTexture: Interface\AddOns\EmberSoul_Coffers\Media\logo.png
 ## SavedVariables: EmberSoulCoffersDB
 ## OptionalDeps: DaylightUI, DaylightUI_AuctionHouse

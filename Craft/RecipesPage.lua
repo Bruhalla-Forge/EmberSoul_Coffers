@@ -11,8 +11,9 @@
 --   * a detail card: reagents (have / need), cost, sale after the AH cut,
 --     profit, "Put it on" for enchants, the Make stepper (no upper limit),
 --     the missing-reagents box (bags, banks and alts), Add to queue, and
---     Create all / Create N while the profession is open, else the secure
---     "Open <Profession>" button (an alt's recipes are read-only),
+--     Create all / Create N while the profession is open, else the
+--     "Open <Profession>" button (Takeover.Open; an alt's recipes are read-only),
+--   * an empty list offers "Read my professions" (Takeover's quiet read),
 --   * the queue card (Craft/Queue.lua builds it) under the list,
 --   * the "Recipes of" sidebar card, the group note and status segments.
 --
@@ -506,15 +507,78 @@ local function builtItems(v, char, skill)
     return {}, 0, nil, nil, true
 end
 
+-- "Read my professions" (Takeover's quiet read) from the empty list.
+local function readClick(v)
+    if inCombat() then
+        Pages.Toast(v.root, "After combat")
+        return
+    end
+    local ok, msg = call(Takeover(), "ReadProfessions", "click")
+    if type(msg) == "string" and msg ~= "" then Pages.Toast(v.root, msg) end
+    Pages.RefreshView(v)
+end
+
+-- The Auction House is open: opening a profession would close it, so a
+-- read waits until it closes (Takeover's "panel" wait) and the buttons say so.
+local function ahOpen() return call(Takeover(), "NeedsConfirm") and true or false end
+
+local function readTipBody()
+    if ahOpen() then
+        return "Opening a profession closes the auction house, so this waits until you close it. "
+            .. "Then it opens each of your crafting professions out of sight for a moment and saves its recipes."
+    end
+    return "Opens each of your crafting professions out of sight for a moment and saves its recipes."
+end
+
+-- The empty list's button, made on first need, under the empty text.
+local function readButton(v)
+    if v.readBtn then return v.readBtn end
+    local b = UI.Button(v.list, "Read my professions", function() readClick(v) end,
+        { height = 32, kind = "primary", tooltip = "Read my professions", tooltipBody = readTipBody })
+    b:SetPoint("TOP", v.list.esEmptyText, "BOTTOM", 0, -14)
+    b:SetFrameLevel(v.list:GetFrameLevel() + 20)
+    b:Hide()
+    v.readBtn = b
+    return b
+end
+
+-- Title, text and whether the read button shows, for a list with nothing saved.
+local function noRecipesState(char, skill)
+    if not isMe(char) then
+        return "No saved recipes", format("Log in to %s once to save their recipes.", charName(char)), false
+    end
+    local p = skill and profInfo(char, skill)
+    if type(p) == "table" and p.craftUI == false then
+        return "No recipes", profName(char, skill) .. " is a gathering profession, so it has no recipes.", false
+    end
+    local status = call(Takeover(), "ReadStatusText")
+    if type(status) == "string" then return "No saved recipes", status, true, true end
+    if ahOpen() then
+        return "No saved recipes",
+            "Opening a profession closes the auction house, so Coffers reads your professions once you close it.", true
+    end
+    return "No saved recipes",
+        "Coffers reads your professions a few seconds after you log in. Read them now to see your recipes here.", true
+end
+
 local function refreshList(v)
     local char, skill = viewChar(), viewProf()
     local items, total, all, firstID, loading = builtItems(v, char, skill)
+    local showRead, busy = false, false
     if loading then
         v.list:SetEmpty("Loading recipes" .. ELLIPSIS, "Working out the costs for this profession.")
     elseif not all or #all == 0 then
-        v.list:SetEmpty("No saved recipes", "Open a profession once on this character to save its recipes.")
+        local title, text
+        title, text, showRead, busy = noRecipesState(char, skill)
+        v.list:SetEmpty(title, text)
     else
         v.list:SetEmpty("", "No recipes match these filters.")
+    end
+    if showRead or v.readBtn then
+        local b = readButton(v)
+        b:SetLabel(ahOpen() and "Read when the auction house closes" or "Read my professions")
+        b:SetShown(showRead and #items == 0)
+        b:SetEnabled(not busy and not inCombat())
     end
     local key = selKey(char, skill)
     local sel = SEL[key]
@@ -549,16 +613,19 @@ end
 -- Detail card
 ---------------------------------------------------------------------------
 
--- UNVERIFIED (T16): the secure overlay (Takeover.AttachOpen) casting the
--- profession spell from our placeholder button. We detach before attaching
--- the same placeholder for another profession.
+-- UNVERIFIED (T16): the button opens the profession itself (Takeover.Open in
+-- its OnClick); the wish below only matters in Takeover's secure fallback,
+-- where an overlay casting the profession spell covers the button. The wish
+-- is kept whether the button shows right now or not (Takeover places the
+-- overlay when it shows), so a refresh while hidden no longer drops it.
 local function setOpenOverlay(v, skill)
     local b = v.openBtn
     if inCombat() then return end
-    if skill and b:IsVisible() then
+    if skill then
         -- AttachOpen replaces any earlier wish for this placeholder.
         if b.esOpenFor ~= skill then
-            if call(Takeover(), "AttachOpen", b, skill) then b.esOpenFor = skill end
+            call(Takeover(), "AttachOpen", b, skill)
+            b.esOpenFor = skill
         end
     else
         -- Always drop Takeover's wish, whatever esOpenFor says: Takeover
@@ -1087,7 +1154,9 @@ local function refreshDetail(v)
     elseif mine then
         local can = call(Takeover(), "CanOpen", skill) and true or false
         v.openBtn:SetLabel("Open " .. pname)
-        v.openBtn:SetKind("primary")
+        -- Armed (Auction House open, pressed once): the warning look until
+        -- the second press or the confirm runs out.
+        v.openBtn:SetKind(call(Takeover(), "IsArmed", v.openBtn, skill) and "danger" or "primary")
         v.openBtn:SetEnabled(can and not combat)
         v.offText:SetText("Counts are estimates until " .. pname .. " is open.")
         st.canOpen = can
@@ -1117,8 +1186,14 @@ local function buttonTip(v, which)
         return "Create all", "Makes as many as your reagents allow."
     elseif which == "open" then
         if not st.mine then return "Log in to craft" end
-        if not st.canOpen then return "Open " .. st.prof, "Open it once from your spellbook so Coffers can learn it." end
-        return "Open " .. st.prof
+        if not st.canOpen then return "Open " .. st.prof, "This character can't open it from here." end
+        if call(Takeover(), "IsArmed", v.openBtn, st.skill) then
+            return "Open " .. st.prof, call(Takeover(), "ConfirmText", st.skill)
+        end
+        if ahOpen() then
+            return "Open " .. st.prof, "This closes the auction house. Press twice to open " .. st.prof .. "."
+        end
+        return "Open " .. st.prof, "Opens " .. st.prof .. " so you can create it."
     end
 end
 
@@ -1229,11 +1304,16 @@ local function buildDetailCard(v, parent)
     v.allBtn = UI.Button(box, "Create all", function() createAllClick(v) end, { height = 36, width = 120 })
     v.makeBtn = UI.Button(box, "Create 1", function() createClick(v) end, { height = 36, width = 160, kind = "primary" })
     v.openBtn = UI.Button(box, "Open", function()
-        -- The secure overlay on top takes the click when it is attached.
+        -- Opens it here, inside this click (Takeover.Open). In Takeover's
+        -- secure fallback an overlay on top takes the click instead.
         local st = v.st
-        if st and st.mine and not st.live then
-            Pages.Toast(v.root, "Open " .. st.prof .. " from your spellbook.")
-        end
+        if not (st and st.mine and not st.live and st.skill) or inCombat() then return end
+        -- While the Auction House is open the first press only asks (Takeover's
+        -- two-press confirm, keyed on this button); its line comes back as msg.
+        local ok, msg = call(Takeover(), "Open", st.skill, function(text)
+            Pages.Toast(v.root, text)
+        end, v.openBtn)
+        if not ok and type(msg) == "string" and msg ~= "" then Pages.Toast(v.root, msg) end
     end, { height = 36, width = 200, kind = "primary" })
     v.offText = UI.Text(box, "small", "textDim", { wrap = true, justifyV = "TOP" })
     UI.AttachTooltip(v.makeBtn, function() return (buttonTip(v, "make")) end,
@@ -1524,7 +1604,7 @@ local function refreshTabs()
             b.esTip = name .. " is open"
         else
             local ago = agoText(p.scannedAt)
-            b.esTip = ago and (name .. MIDDOT .. "saved " .. ago) or (name .. MIDDOT .. "open it once to save its recipes")
+            b.esTip = ago and (name .. MIDDOT .. "saved " .. ago) or (name .. MIDDOT .. "recipes not saved yet")
         end
         paintTab(b)
         sizeFill(b)
@@ -1783,6 +1863,8 @@ ns.Listen("RecipesUpdated", everything, "recipes updated")
 ns.Listen("ProfessionOpened", everything, "recipes prof opened")
 ns.Listen("ProfessionClosed", everything, "recipes prof closed")
 ns.Listen("CraftCostsChanged", Pages.RefreshViews, "recipes costs")
+-- The quiet read's progress shows in the empty list.
+ns.Listen("ProfessionReadChanged", Pages.RefreshViews, "recipes read progress")
 ns.Listen("PlayerReady", function() refreshSide() end, "recipes of ready")
 ns.Listen("SetupDone", function() refreshSide() end, "recipes of setup")
 ns.Listen("SettingsChanged", function(path)
@@ -1807,6 +1889,18 @@ ns.Listen("CraftStopped", function(recipeID, done)
     end
 end, "recipes craft stopped")
 -- Craft buttons are off in combat; secure overlays are Takeover's business.
+-- The two-press "Open <Profession>" confirm (Auction House open): the armed
+-- button's look and, if the mouse is on it, its tooltip.
+ns.Listen("ProfessionOpenConfirm", function()
+    refreshDetails()
+    for _, v in ipairs(views) do
+        local b = v.openBtn
+        if b and b:IsVisible() and GameTooltip:GetOwner() == b then ExecuteFrameScript(b, "OnEnter") end
+    end
+end, "recipes open confirm")
+-- The read button's words and the Open tooltips follow the Auction House.
+ns.Listen("AHOpened", Pages.RefreshViews, "recipes ah opened")
+ns.Listen("AHClosed", Pages.RefreshViews, "recipes ah closed")
 ns.On("PLAYER_REGEN_DISABLED", function() combatFlag = true; refreshDetails() end, "recipes combat")
 ns.On("PLAYER_REGEN_ENABLED", function() combatFlag = false; refreshDetails() end, "recipes combat end")
 
@@ -1828,9 +1922,10 @@ ns.Probe.Register("craftui", function(add)
         tostring(Recipes() ~= nil), tostring(Cost() ~= nil), tostring(Queue() ~= nil),
         tostring(Takeover() ~= nil), tostring(Shopping() ~= nil), tostring(Craft.Compact ~= nil))
     for i, v in ipairs(views) do
-        add("view %d: visible %s, rows %s, selected %s, open overlay %s, combat %s", i,
+        add("view %d: visible %s, rows %s, selected %s, open wish %s, read button %s, combat %s", i,
             tostring(v.root:IsVisible()), tostring(v.total), tostring(v.selID),
-            tostring(v.openBtn and v.openBtn.esOpenFor), tostring(inCombat()))
+            tostring(v.openBtn and v.openBtn.esOpenFor), tostring(v.readBtn ~= nil and v.readBtn:IsShown()),
+            tostring(inCombat()))
     end
     add("sidebar cards: recipesOf %s (shown %s), queue card %s",
         tostring(side ~= nil), tostring(side and side:IsShown()), tostring(P.queue ~= nil))

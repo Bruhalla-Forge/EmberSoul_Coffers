@@ -18,7 +18,7 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 ### One window
 - A movable window with a left navigation, a status bar, your gold, and the current market. It remembers its position and last page, closes with Escape, and fades in and out (motion can be turned down or off).
 - Open it with `/coffers`, the AddOns menu on the minimap, or a key binding.
-- **Settings** has its own page in the window (the gear in the title bar, right-click on the AddOns-menu entry, or `/coffers settings`): who runs the Auction House and profession windows, tooltip lines, alerts, colour scheme, fonts, window scale, motion and corners (Sharp, Soft or Round). Changes apply as you make them. The game's Options > AddOns list keeps a short entry with an **Open settings** button.
+- **Settings** has its own page in the window (the gear in the title bar, right-click on the AddOns-menu entry, or `/coffers settings`): who runs the Auction House and profession windows, reading your professions at login, tooltip lines, alerts, colour scheme, fonts, window scale, motion and corners (Sharp, Soft or Round). Changes apply as you make them. The game's Options > AddOns list keeps a short entry with an **Open settings** button.
 
 ### Prices
 - Prices are captured from every search, browse and full scan, whichever window you use.
@@ -32,7 +32,9 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 - Each line can be turned off in Settings. No lines are added in combat.
 
 ### Auction House: Browse and buy
-- Search with filters: Deals only, Usable by me, level range and category. Sort by any column.
+- Search with filters: Deals only, Usable by me, category and level range. Pick a preset range or type your own (for example 23–31).
+- Sort by any column, including **Lvl**, the level needed to use the item.
+- Clearing the search, or the X in the detail pane, empties the pane.
 - The detail pane shows a 14-day price chart, the usual price, the lowest price now, ~sells per day and how many you own.
 - **Buy now** buys the cheapest listing, one listing per press. Commodities ask for a quote first, then a second press confirms.
 - Anything priced above 120% of the usual price needs one more press, so you never overpay by accident.
@@ -41,17 +43,21 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 ### Auction House: Sell with rules
 - Ready-made rules (Quick sale, Copper under, Match the market, Patient seller, Clear out) or your own: undercut by a percentage or a fixed amount, a price floor, what to do below the floor, and what to do when nobody else is selling.
 - Every rule is described in a plain sentence, with an example.
+- A **default rule** covers every item without a rule of its own, and each item type (weapons, armor, trade goods and so on) can have its own rule. An item uses its own rule first, then its type's, then the default. Change them in Settings or from the Sell page.
+- Pick an item to see the auction house right now: the cheapest listings, your own marked, and where your price would land.
+- A warning when a vendor would pay more than you'd get after the cut; posting it then takes a second press. Rules can use the vendor price as their floor.
 - Items in your bags are grouped by rule, each with a status: ready to post, holding, check price or needs a price.
 - Live deposit and an estimated 5% Auction House cut before you post.
 - **Post next** posts one item per press, from a button or a key binding.
 
 ### Auction House: My auctions
-- Active, sold and expired auctions, with undercut detection and a chat alert.
+- Active, sold and expired auctions, with undercut detection and a chat alert. New auctions show up as soon as you post them.
 - **Cancel next undercut** shows the cost first; a paid cancel needs a second press.
 - **Repost next expired** puts expired items from your bags back up at your last price, one per press.
 
 ### Professions: Recipes
-- Every character's recipes and skill levels are saved each time it opens a profession, so you can browse an alt's recipes from any character (read-only).
+- A few seconds after you log in, Coffers reads this character's professions out of sight, so the recipe pages fill without you opening a profession. It waits until you are out of combat with no other window open, and only reads what is new. Turn it off in Settings, or press **Read my professions** on an empty page.
+- Every character's recipes and skill levels are saved, so you can browse an alt's recipes from any character (read-only). Log in to an alt once to save its recipes.
 - A Recipes page with profession tabs and skill bars, categories, search, and Can make / Skill-ups / Profitable / Favourites filters. Difficulty colours match the game's, and cooldowns count down.
 - The detail pane shows each reagent (what you have and need), the reagent cost, what it sells for after the Auction House cut, and the profit per craft.
 - **Create**, **Create all** and **Add to queue** with a count. With the profession closed, **Open <profession>** opens it.
@@ -245,7 +251,7 @@ end
 | `AH/Sell.lua` | The Sell page and Post next |
 | `AH/MyAuctions.lua` | My auctions: undercuts, cancel and repost |
 | `Craft/Recipes.lua` | Recipe cache (skill bars and recipes per character), vendor prices, crafting cost and profit, crafted output to cost of goods, the "Used in" tooltip line |
-| `Craft/Takeover.lua` | Who runs the profession window, parking the game's window, and the "Open <profession>" buttons |
+| `Craft/Takeover.lua` | Who runs the profession window, parking the game's window, the "Open <profession>" buttons and reading your professions at login |
 | `Craft/Queue.lua` | The craft queue, Create / Create all, Craft next (button and key), enchant targets and run tracking |
 | `Craft/WhatToMake.lua` | The What to make page and the Crafter card |
 | `Craft/RecipesPage.lua` | The Recipes page, the Crafting nav group and the Recipes of card |

@@ -256,6 +256,14 @@ local function buildProfOwnerCard(parent, c)
     r:SetHeight(c.profOwner:GetHeight())
     r.esH = c.profOwner:GetHeight()
     r.esNeed = function() return OWNER_NEED end
+    -- Read the recipes quietly after login (Craft/Takeover.lua).
+    local r2 = addRow(card, 22)
+    c.autoRead = UI.Check(r2, "Read my professions at login", function(_, checked)
+        Data.Set("craft.autoRead", checked and true or false)
+    end, { tooltip = "Read my professions at login",
+           tooltipBody = "A few seconds after you log in, out of combat and with no other window open, Coffers opens each profession out of sight for a moment to save its recipes. Only when there is something new to read." })
+    c.autoRead:SetPoint("LEFT", r2, "LEFT", 0, 0)
+    r2.esNeed = function() return c.autoRead:GetWidth() end
     return card
 end
 
@@ -403,9 +411,17 @@ local function buildCards(p)
     local scheme = buildSchemeCard(child, c)
     local fonts = buildFontsCard(child, c)
     local window = buildWindowCard(child, c)
+    -- AH/Rules.lua builds the Selling card (default and item-type rules)
+    -- and keeps it in sync itself.
+    local rules = ns.AH and ns.AH.Rules
+    local selling = rules and rules.BuildSettingsCard and rules.BuildSettingsCard(child)
     c.left = { owner, prof, tips, alerts }
     c.right = { scheme, fonts, window }
     c.cards = { owner, prof, tips, alerts, scheme, fonts, window }
+    if selling then
+        table.insert(c.left, 3, selling)
+        table.insert(c.cards, 3, selling)
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -602,6 +618,7 @@ local function sync(p)
     local profOwner = Data.Get("owners.prof") or "coffers"
     if profOwner == "daylight" and not profDaylightOn() then profOwner = nil end
     c.profOwner:SetValue(profOwner)
+    c.autoRead:SetChecked(Data.Get("craft.autoRead") ~= false)
     for key, check in pairs(c.tips) do
         check:SetChecked(Data.Get("tooltip." .. key) and true or false)
     end

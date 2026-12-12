@@ -15,11 +15,22 @@
 --     for the full window.
 -- Linked, guild and NPC crafting views go back to the game for that visit.
 --
--- "Open <profession>" buttons: a profession opens from its spell, which only
--- a secure button may cast from a click. Pooled SecureActionButtonTemplate
--- overlays (no global names) sit on a holder parented to UIParent, never in
--- our windows, and lie over our ordinary placeholder buttons out of combat.
--- They are cleared and hidden as combat starts and put back after it.
+-- "Open <profession>" buttons: our ordinary buttons call Takeover.Open from
+-- their own OnClick, which calls C_TradeSkillUI.OpenTradeSkill(skillLineID)
+-- (no HasRestrictions in TradeSkillUIDocumentation.lua; Blizzard calls it
+-- from plain clicks, e.g. Blizzard_Professions_Bootstrap.lua:17). If that
+-- fails or nothing opens within OPEN_WAIT, the rest of the session uses the
+-- fallback: pooled SecureActionButtonTemplate overlays (no global names) on
+-- a holder parented to UIParent, never in our windows, that cast the
+-- profession spell and lie over the placeholder buttons out of combat. They
+-- are cleared and hidden as combat starts and put back after it.
+--
+-- Reading quietly: after login (settings.craft.autoRead) and from the
+-- "Read my professions" button, each crafting profession whose recipes are
+-- missing or out of date is opened with OpenTradeSkill while the frame is
+-- parked and our own windows stay shut (a "silent" visit), Recipes.lua
+-- saves it, and it closes again; one profession at a time, out of combat,
+-- outside instances (login only) and with no other panel open.
 --
 -- Rules kept here:
 --   * Nothing is parked before Welcome is finished (owner "blizzard" then).
@@ -32,9 +43,12 @@
 -- Close(), IsOpen(), IsParked(), Mode(), AttachOpen(placeholder, skillLineID),
 -- DetachOpen(placeholder), SetSpellAttributes(button, spellID), CanOpen(id).
 -- Extras: FullWindow() (the compact window's "Full window" link),
--- SpellFor(skillLineID), RefreshOverlays().
+-- SpellFor(skillLineID), RefreshOverlays(), Open(skillLineID, onFail, confirmKey),
+-- NeedsConfirm(), IsArmed(confirmKey, skillLineID), ClearConfirm(), ConfirmText(id),
+-- DirectOpenBroken(), ReadProfessions(source), ReadState(), ReadStatusText().
 -- Signals: OwnerChanged("prof", owner), ProfessionFrameShown(mode),
--- ProfessionFrameHidden().
+-- ProfessionFrameHidden(), ProfessionOpenFallback(), ProfessionOpenConfirm(key or nil),
+-- ProfessionReadChanged(readState).
 
 local ADDON, ns = ...
 local Craft = ns.Craft
@@ -72,7 +86,32 @@ local state = {
     opened = false,        -- we opened the main window: closing the profession closes it
     closing = false,       -- Close() ran in combat; the frame hides after the fight
     daylightNoted = false, -- the DaylightUI line was printed this session
+    silent = false,        -- this visit is a quiet read: parked, none of our windows
+    fight = false,         -- PLAYER_REGEN_DISABLED seen (it fires before the lockdown)
 }
+
+-- Opening from our buttons: the direct call, or the secure fallback.
+local direct = {
+    broken = false,        -- the direct call failed this session: overlays from now on
+    why = nil,             -- why it failed (probe)
+    tries = 0, worked = 0,
+    last = nil, lastAt = nil, lastID = nil,
+}
+local tsSeen = 0           -- TRADE_SKILL_SHOW / DATA_SOURCE_CHANGED count (open checks)
+
+-- The quiet reader (filled in below).
+local reader = {
+    active = false, list = nil, i = 0, cur = nil, token = 0, source = nil,
+    phase = nil,           -- "opening" | "scanning" | "closing"
+    timer = nil,
+    pending = nil,         -- "login" | "click" while waiting for a quiet moment
+    pendingWhy = nil, pendingDetail = nil, pendingTicker = nil,
+    lateUntil = nil,       -- a stopped open may still arrive until then: close it
+    loginTried = false,
+    results = {},          -- skillLineID -> { at, result, source, name }
+    last = nil,            -- { at, source, result } of the last run or refusal
+}
+local abortRead            -- abortRead(why), defined with the reader
 
 -- Small helper: call a function on another module if it exists yet.
 local function call(mod, name, ...)
@@ -134,13 +173,16 @@ function Takeover.SpellFor(skillLineID)
     return nil
 end
 
--- Own character, spell known, and the profession has a crafting window.
+-- Own character's profession with a crafting window. The direct open needs
+-- only the skill line; the secure fallback needs the spell too.
 function Takeover.CanOpen(skillLineID)
-    if not skillLineID or not Takeover.SpellFor(skillLineID) then return false end
+    if not skillLineID then return false end
     local e = profSpells[skillLineID]
-    if e and e.craftUI ~= nil then return e.craftUI end
     local key = myKey()
     local cache = key and call(Recipes(), "Get", key, skillLineID)
+    if not e and type(cache) ~= "table" then return false end
+    if direct.broken and not Takeover.SpellFor(skillLineID) then return false end
+    if e and e.craftUI ~= nil then return e.craftUI end
     if type(cache) == "table" and cache.craftUI == false then return false end
     return true
 end
@@ -372,6 +414,10 @@ end
 local function evaluate()
     local f = host()
     if not (f and f:IsShown()) or not state.ours or state.closing then return end
+    if state.silent then
+        park()   -- a quiet read: parked, and none of our windows
+        return
+    end
     if foreignView() then
         handBack()
         return
@@ -423,6 +469,41 @@ end
 
 local function onHostShow()
     state.open = true
+    -- A quiet read (or a stopped one arriving late): parked, whoever owns it.
+    local quiet = state.silent
+    if not reader.active then
+        local late = reader.lateUntil and GetTime() < reader.lateUntil
+        if quiet or late then
+            reader.lateUntil = nil
+            -- Only a trade skill arriving late is ours to close. The book page,
+            -- or a frame with no trade skill behind it, is the player's own open.
+            local f = host()
+            local book = f and f.BookPage and f.BookPage:IsShown()
+            quiet = (not book) and (tradeSkillLine() ~= nil or call(Recipes(), "TradeSkillOpen") == true)
+            state.silent = quiet and true or false
+        end
+    end
+    if quiet then
+        state.silent = true
+        state.decided, state.ours = true, true
+        state.mode, state.shownSkill = nil, nil
+        park()
+        if not reader.active then
+            ns.After(0, function()
+                if state.silent and C_TradeSkillUI and C_TradeSkillUI.CloseTradeSkill then
+                    pcall(C_TradeSkillUI.CloseTradeSkill)
+                end
+                -- Backup: a late visit must not leave the frame up while parked.
+                ns.After(0.3, function()
+                    ns.AfterCombat(function()
+                        local fr = host()
+                        if state.silent and fr and fr:IsShown() then HideUIPanel(fr) end
+                    end, "prof read hide", "profession late read hide")
+                end, "profession late read check")
+            end, "profession late read close")
+        end
+        return
+    end
     if decide() then
         park()
         scheduleEval()
@@ -431,17 +512,21 @@ end
 
 local function onHostHide()
     local wasOurs = state.ours
+    local wasSilent = state.silent
     state.open = false
     state.decided = false
     state.ours = false
     state.mode = nil
     state.shownSkill = nil
     state.closing = false
-    if wasOurs then
+    state.silent = false
+    if wasOurs and not wasSilent then
         closeOurViews()
         ns.Fire("ProfessionFrameHidden")
     end
     if state.parked then unpark() end
+    -- Something else closed it in the middle of a read (another panel, Escape).
+    if reader.active and reader.phase ~= "closing" then abortRead("closed") end
 end
 
 local function installHooks()
@@ -575,6 +660,8 @@ end
 
 local function overlayClick(self)
     local p = self.esPlaceholder
+    -- The confirmed second press (Auction House open) has now been used.
+    if p and Takeover.IsArmed(p, wantedOpen[p]) then Takeover.ClearConfirm() end
     if p and type(p.esAfterOpen) == "function" then p.esAfterOpen(p) end
 end
 
@@ -608,12 +695,18 @@ local function release(p)
     free[#free + 1] = b
 end
 
--- Puts (or keeps) an overlay on a placeholder. Out of combat only.
+-- Puts (or keeps) an overlay on a placeholder. Out of combat only. Only in
+-- the fallback: while the direct call works, the placeholder's own click
+-- opens the profession and no overlay may cover it.
 local function place(p)
     if InCombatLockdown() then return false end
     local id = wantedOpen[p]
     local spellID = id and Takeover.SpellFor(id)
-    if not spellID or not Takeover.CanOpen(id) or isLive(id) or not p:IsVisible() then
+    -- While the Auction House is open the first press must reach the
+    -- placeholder (it asks to confirm); the overlay comes once it is armed.
+    local waitConfirm = Takeover.NeedsConfirm() and not Takeover.IsArmed(p, id)
+    if not direct.broken or not spellID or not Takeover.CanOpen(id) or isLive(id) or not p:IsVisible()
+        or waitConfirm then
         release(p)
         return false
     end
@@ -627,7 +720,13 @@ local function place(p)
     b:ClearAllPoints()
     b:SetAllPoints(p)
     b:SetFrameStrata(p:GetFrameStrata())
-    b:SetFrameLevel(math.min(10000, p:GetFrameLevel() + OVERLAY_LEVELS))
+    -- Above the placeholder and anything it holds.
+    local top = p:GetFrameLevel()
+    for _, child in ipairs({ p:GetChildren() }) do
+        local l = child:GetFrameLevel()
+        if l and l > top then top = l end
+    end
+    b:SetFrameLevel(math.min(10000, top + OVERLAY_LEVELS))
     b:Show()
     return true
 end
@@ -641,16 +740,19 @@ local function hookPlaceholder(p)
     ns.HookScript(p, "OnShow", function(self)
         if wantedOpen[self] and not InCombatLockdown() then place(self) end
     end, "open placeholder show")
-    -- The mouse reached the placeholder, so it is over its overlay (our
-    -- window was raised): lay the overlay back on top. The overlay's own
-    -- OnEnter runs this hook too (overlayEnter), when nothing needs to move.
+    -- The mouse reached the placeholder, so it may be over its overlay (a
+    -- click raised our toplevel window, and its children with it): lay the
+    -- overlay back on top. The overlay's own OnEnter runs this hook too
+    -- (overlayEnter); place() is cheap and idempotent.
     ns.HookScript(p, "OnEnter", function(self)
-        local b = attached[self]
-        if not b or not wantedOpen[self] or InCombatLockdown() then return end
-        if b:GetFrameStrata() ~= self:GetFrameStrata() or b:GetFrameLevel() <= self:GetFrameLevel() then
-            place(self)
-        end
+        if not wantedOpen[self] or InCombatLockdown() then return end
+        if attached[self] or direct.broken then place(self) end
     end, "open placeholder enter")
+    -- A press reached the placeholder itself: in the fallback the overlay
+    -- was not on top. Put it back so the next press lands on it.
+    ns.HookScript(p, "OnMouseDown", function(self)
+        if wantedOpen[self] and direct.broken and not InCombatLockdown() then place(self) end
+    end, "open placeholder press")
 end
 
 -- Puts a secure "Open <profession>" overlay over placeholder (a plain button
@@ -705,6 +807,8 @@ end
 -- they are (no blocked-action errors) and onCombatEnd re-places them.
 -- UNVERIFIED (T16): whether InCombatLockdown() is still false here.
 local function onCombatStart()
+    state.fight = true
+    if reader.active then abortRead("combat") end
     for p in pairs(attached) do
         if wantedOpen[p] and not p.esOpenCombat then
             p.esOpenCombat = {
@@ -719,6 +823,7 @@ local function onCombatStart()
 end
 
 local function onCombatEnd()
+    state.fight = false
     -- Overlays detached during the fight (DetachOpen waits for this).
     for p in pairs(attached) do
         if not wantedOpen[p] then release(p) end
@@ -745,13 +850,591 @@ if type(ns.Window.SetStrata) == "function" then
 end
 
 ---------------------------------------------------------------------------
+-- Opening a profession from our own buttons
+---------------------------------------------------------------------------
+
+local OPEN_WAIT = 2         -- the trade skill must arrive by then, else the fallback
+local ELLIPSIS = "\226\128\166"
+
+local function profName(skillLineID)
+    local e = profSpells[skillLineID]
+    if e and e.name then return e.name end
+    local n = call(Recipes(), "ProfessionName", skillLineID)
+    if type(n) == "string" then return n end
+    local key = myKey()
+    local cache = key and call(Recipes(), "Get", key, skillLineID)
+    return (type(cache) == "table" and cache.name) or "the profession"
+end
+
+local function tradeSkillAPI()
+    local tsu = C_TradeSkillUI
+    return tsu and type(tsu.OpenTradeSkill) == "function" and type(tsu.CloseTradeSkill) == "function"
+end
+
+-- The direct call did not work: secure overlays (and the key's spell) from
+-- now on, this session.
+local function useFallback(why)
+    direct.why = why
+    if direct.broken then return end
+    direct.broken = true
+    Takeover.RefreshOverlays()
+    ns.Fire("ProfessionOpenFallback")
+end
+
+function Takeover.DirectOpenBroken() return direct.broken end
+
+local openToken = 0
+
+local function againText(skillLineID)
+    return "Press again to open " .. profName(skillLineID) .. "."
+end
+
+-- The direct call. Out of combat, from an ordinary click.
+local function doOpen(skillLineID, onFail)
+    if InCombatLockdown() or state.fight then return false, "After combat" end
+    if isLive(skillLineID) then return true end
+    if not tradeSkillAPI() then
+        useFallback("OpenTradeSkill missing")
+        return false, againText(skillLineID)
+    end
+    direct.tries = direct.tries + 1
+    reader.lateUntil = nil   -- this open is the player's, not a stopped read's
+    local seen = tsSeen
+    -- UNVERIFIED (T16): OpenTradeSkill from an ordinary click opens this
+    -- character's profession on Forever (no HasRestrictions in the docs).
+    local ok, opened = pcall(C_TradeSkillUI.OpenTradeSkill, skillLineID)
+    direct.lastAt, direct.lastID = time(), skillLineID
+    direct.last = ok and ("returned " .. tostring(opened)) or ("error " .. tostring(opened))
+    if not ok or opened == false then
+        -- A profession no longer on this character is not the call's fault.
+        if next(profSpells) and not profSpells[skillLineID] then
+            return false, profName(skillLineID) .. " isn't on this character any more."
+        end
+        useFallback(direct.last)
+        return false, againText(skillLineID)
+    end
+    openToken = openToken + 1
+    local token = openToken
+    ns.After(OPEN_WAIT, function()
+        if token ~= openToken then return end
+        if tsSeen ~= seen or isLive(skillLineID) then
+            direct.worked = direct.worked + 1
+            return
+        end
+        direct.last = "nothing opened in " .. OPEN_WAIT .. " s"
+        useFallback(direct.last)
+        local msg = againText(skillLineID)
+        if type(onFail) == "function" then
+            onFail(msg)
+        else
+            ns.Print("%s didn't open that way. %s", profName(skillLineID), msg)
+        end
+    end, "profession open check")
+    return true
+end
+
+---------------------------------------------------------------------------
+-- Two presses while the Auction House is open
+---------------------------------------------------------------------------
+
+-- Opening a profession makes the game's panel manager close the Auction
+-- House. While it is open, each "Open <profession>" button (its confirm key:
+-- the button itself, or a name for the key binding) asks first: the first
+-- press only arms it, a second press on the same key for the same
+-- profession within CONFIRM_TIME opens it. Away from the AH: one press.
+local CONFIRM_TIME = 5
+local confirm = { key = nil, skill = nil, timer = nil }
+
+function Takeover.NeedsConfirm()
+    return call(ns.AH, "IsOpen") and true or false
+end
+
+function Takeover.IsArmed(confirmKey, skillLineID)
+    return confirmKey ~= nil and skillLineID ~= nil and confirm.key == confirmKey
+        and confirm.skill == skillLineID and Takeover.NeedsConfirm()
+end
+
+-- Drops the armed press (used, timed out, or the AH closed).
+function Takeover.ClearConfirm()
+    if confirm.timer then confirm.timer:Cancel() end
+    confirm.timer = nil
+    if confirm.key == nil then return end
+    confirm.key, confirm.skill = nil, nil
+    Takeover.RefreshOverlays()
+    ns.Fire("ProfessionOpenConfirm", nil)
+end
+
+-- The armed press's line (toast, chat and tooltip).
+function Takeover.ConfirmText(skillLineID)
+    return "This closes the auction house. Press again to open " .. profName(skillLineID) .. "."
+end
+
+-- The first press: arms this key; returns the line to show.
+local function armConfirm(confirmKey, skillLineID)
+    if confirm.timer then confirm.timer:Cancel() end
+    confirm.key, confirm.skill = confirmKey, skillLineID
+    confirm.timer = ns.NewTimer(CONFIRM_TIME, function()
+        confirm.timer = nil
+        Takeover.ClearConfirm()
+    end, "profession open confirm")
+    -- In the secure fallback the overlay goes on now, for the second press.
+    Takeover.RefreshOverlays()
+    ns.Fire("ProfessionOpenConfirm", confirmKey)
+    return Takeover.ConfirmText(skillLineID)
+end
+
+-- Our "Open <profession>" buttons call this inside their OnClick. Returns
+-- ok, message (a short line for a toast). onFail(message) runs if nothing
+-- opened within OPEN_WAIT (the overlays are then in place: click again).
+-- confirmKey (the button, or a name): while the Auction House is open the
+-- first press returns false, message, "confirm" and only a second press on
+-- the same key within CONFIRM_TIME opens it. No key: opens at once.
+function Takeover.Open(skillLineID, onFail, confirmKey)
+    if ns.dead or not skillLineID then return false end
+    if InCombatLockdown() or state.fight then return false, "After combat" end
+    if not Takeover.CanOpen(skillLineID) then
+        return false, profName(skillLineID) .. " can't be opened on this character."
+    end
+    if confirmKey ~= nil and Takeover.NeedsConfirm() and not isLive(skillLineID) then
+        if not Takeover.IsArmed(confirmKey, skillLineID) then
+            return false, armConfirm(confirmKey, skillLineID), "confirm"
+        end
+        Takeover.ClearConfirm()
+    end
+    if reader.active then
+        -- The player wants a profession now: stop reading, then open it.
+        abortRead("you opened a profession")
+        ns.After(0.5, function() doOpen(skillLineID, onFail) end, "profession open after read")
+        return true
+    end
+    return doOpen(skillLineID, onFail)
+end
+
+---------------------------------------------------------------------------
+-- Reading the professions quietly (login, and "Read my professions")
+---------------------------------------------------------------------------
+
+local READ_SETTLE = 3      -- seconds after the world has loaded
+local READ_ARRIVE = 5      -- the trade skill must open and settle by then
+local READ_SCAN = 20       -- and its recipes be saved by then
+local READ_GAP = 0.5       -- between two professions
+local READ_LATE = 1.5      -- a stopped open that may still arrive is closed until then
+local CLOSE_WAIT = 3       -- how long the next profession waits for the last one to close
+local CLOSE_STEP = 0.25    -- checks while it waits
+local WAIT_EVERY = 2       -- checks for a quiet moment while waiting
+local WAIT_LOGIN = 150     -- checks (5 minutes) after login
+local WAIT_CLICK = 300     -- checks (10 minutes) after a click
+
+-- Reasons a read waits instead of giving up.
+local WAITABLE = { combat = true, panel = true, instance = true, open = true, crafting = true,
+                   dead = true, taxi = true }
+
+-- Frames that count as "something is open" besides the panel manager's slots.
+local BUSY_FRAMES = { "AuctionHouseFrame", "MailFrame", "BankFrame", "MerchantFrame", "ClassTrainerFrame",
+                      "GossipFrame", "QuestFrame", "TradeFrame", "LootFrame", "ProfessionsCustomerOrdersFrame",
+                      "GuildBankFrame", "ItemUpgradeFrame" }
+local PANEL_SLOTS = { "left", "center", "right", "doublewide", "fullscreen" }
+
+-- The name of an open panel, or nil. GetUIPanel(key): UIParentPanelManager.lua:946.
+local function busyPanel()
+    if call(ns.AH, "IsOpen") then return "AuctionHouseFrame" end
+    if type(GetUIPanel) == "function" then
+        for _, key in ipairs(PANEL_SLOTS) do
+            local ok, f = pcall(GetUIPanel, key)
+            if ok and type(f) == "table" then
+                local name = f.GetName and f:GetName()
+                return name or key
+            end
+        end
+    end
+    for _, name in ipairs(BUSY_FRAMES) do
+        local f = _G[name]
+        if type(f) == "table" and type(f.IsShown) == "function" and f:IsShown() then return name end
+    end
+    return nil
+end
+
+-- nil when a read may start now, else a reason key (and a detail).
+local function whyNotNow(source)
+    if ns.dead then return "off" end
+    if InCombatLockdown() or state.fight then return "combat" end
+    -- ShowUIPanel refuses most panels while dead (UIParentPanelManager.lua:211).
+    if type(UnitIsDeadOrGhost) == "function" then
+        local ok, dead = pcall(UnitIsDeadOrGhost, "player")
+        if ok and not ns.IsSecret(dead) and dead then return "dead" end
+    end
+    if type(UnitOnTaxi) == "function" then
+        local ok, taxi = pcall(UnitOnTaxi, "player")
+        if ok and not ns.IsSecret(taxi) and taxi then return "taxi" end
+    end
+    if not (Data.db and Data.db.setup and Data.db.setup.done) then return "setup" end
+    if not Data.CanWrite() then return "readonly" end
+    if Takeover.DaylightActive() then return "daylight" end
+    if not tradeSkillAPI() then return "api" end
+    local f = host()
+    if state.open or (f and f:IsShown()) or call(Recipes(), "TradeSkillOpen") then return "open" end
+    local Q = ns.Craft.Queue
+    if Q and type(Q.CurrentRun) == "function" and Q.CurrentRun() then return "crafting" end
+    if source == "login" and type(IsInInstance) == "function" then
+        local ok, inside = pcall(IsInInstance)
+        if ok and not ns.IsSecret(inside) and inside then return "instance" end
+    end
+    local panel = busyPanel()
+    if panel then return "panel", panel end
+    return nil
+end
+
+local function readState()
+    local cur = reader.cur
+    return {
+        active = reader.active, index = reader.i, total = reader.list and #reader.list or 0,
+        name = cur and cur.name, source = reader.source,
+        pending = reader.pending, pendingWhy = reader.pendingWhy, pendingDetail = reader.pendingDetail,
+        last = reader.last,
+    }
+end
+Takeover.ReadState = readState
+
+local function fireRead() ns.Fire("ProfessionReadChanged", readState()) end
+
+-- One line for the pages while a read runs or waits, else nil.
+function Takeover.ReadStatusText()
+    if reader.active and reader.cur then
+        return string.format("Reading %s%s %d of %d", tostring(reader.cur.name or "?"), ELLIPSIS,
+            reader.i, reader.list and #reader.list or 0)
+    end
+    if reader.pending == "click" then
+        local why = reader.pendingWhy
+        if why == "combat" then return "Reads after combat" end
+        if why == "panel" then
+            if reader.pendingDetail == "AuctionHouseFrame" then return "Reads when you close the auction house" end
+            return "Reads when you close the open window"
+        end
+        if why == "open" then return "Reads when the profession window closes" end
+        if why == "crafting" then return "Reads when crafting stops" end
+        return "Waiting to read" .. ELLIPSIS
+    end
+    return nil
+end
+
+local function refusalText(why)
+    if why == "setup" then return "Finish the welcome first." end
+    if why == "readonly" then return "Coffers can't save right now." end
+    if why == "daylight" then return "Daylight UI runs your professions: open one there to save it." end
+    if why == "api" then return "Open a profession once to save its recipes." end
+    if why == "off" then return "EmberSoul Coffers is off." end
+    return "Can't read right now."
+end
+
+-- This character's crafting professions to read: all of them (a click), or
+-- the ones whose recipes are missing or out of date (login).
+local function toRead(all)
+    readProfessions()
+    local out = {}
+    for id, e in pairs(profSpells) do
+        if e.craftUI == true then
+            local why = call(Recipes(), "NeedsRead", id)
+            if all or why then out[#out + 1] = { id = id, name = e.name, why = why } end
+        end
+    end
+    table.sort(out, function(a, b)
+        if a.name ~= b.name then return tostring(a.name) < tostring(b.name) end
+        return a.id < b.id
+    end)
+    return out
+end
+
+local function stopTimer()
+    if reader.timer then reader.timer:Cancel() end
+    reader.timer = nil
+end
+
+local onInteraction   -- set below (registered only while a read runs)
+
+local function finishRead(result)
+    stopTimer()
+    reader.token = reader.token + 1
+    reader.active = false
+    reader.phase = nil
+    reader.cur = nil
+    reader.list = nil
+    reader.i = 0
+    reader.last = { at = time(), source = reader.source, result = result }
+    -- Quiet only while our frame is still up (abortRead's hide job needs it);
+    -- otherwise the player's next open would be taken for a read.
+    local f = host()
+    if not (f and f:IsShown()) then state.silent = false end
+    ns.Off("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", onInteraction)
+    fireRead()
+end
+
+local function noteResult(item, result)
+    if not item then return end
+    reader.results[item.id] = { at = time(), result = result, source = reader.source, name = item.name }
+end
+
+-- Stops the run: closes what it opened and hands the frame back. The next
+-- login tries again (a click can be pressed again).
+abortRead = function(why)
+    if not reader.active then return end
+    stopTimer()
+    reader.token = reader.token + 1
+    noteResult(reader.cur, "stopped: " .. tostring(why))
+    local wasOpening = reader.phase == "opening"
+    reader.phase = "closing"
+    local f = host()
+    local shown = f and f:IsShown()
+    -- A frame up without the quiet flag is the player's own open: leave it.
+    local playersOwn = shown and not state.silent
+    if playersOwn then
+        -- nothing to close: the reader's own visit is already gone
+    elseif shown or call(Recipes(), "TradeSkillOpen") then
+        if C_TradeSkillUI and C_TradeSkillUI.CloseTradeSkill then pcall(C_TradeSkillUI.CloseTradeSkill) end
+    elseif wasOpening and why ~= "nothing arrived" then
+        -- Asked for, not here yet: if it still arrives soon, close it at once.
+        -- (After "nothing arrived" READ_ARRIVE has passed: nothing more comes.)
+        reader.lateUntil = GetTime() + READ_LATE
+    end
+    if not shown then state.silent = false end
+    -- The frame hides with the trade skill (Camelot OnTradeSkillClosed). If
+    -- it is still up, hide it now or after the fight; it stays parked meanwhile.
+    ns.After(0.3, function()
+        ns.AfterCombat(function()
+            local fr = host()
+            if state.silent and fr and fr:IsShown() then HideUIPanel(fr) end
+        end, "prof read hide", "profession read hide")
+    end, "profession read stop")
+    finishRead("stopped: " .. tostring(why))
+end
+
+-- The player talked to something (vendor, mailbox, banker...): stop.
+-- Opening a profession may be an interaction of its own (ProfessionsFrame's
+-- OnHide clears Enum.PlayerInteractionType.Professions): that one is ours.
+onInteraction = function(_, kind)
+    if not reader.active then return end
+    local PIT = Enum and Enum.PlayerInteractionType
+    if PIT and not ns.IsSecret(kind) and kind == PIT.Professions then return end
+    abortRead("another window opened")
+end
+
+local readNext
+
+-- The current profession is saved (or gave up): close it, then the next one.
+local function closeCurrent(result)
+    stopTimer()
+    noteResult(reader.cur, result)
+    reader.phase = "closing"
+    reader.token = reader.token + 1
+    local token = reader.token
+    if C_TradeSkillUI and C_TradeSkillUI.CloseTradeSkill then pcall(C_TradeSkillUI.CloseTradeSkill) end
+    local fs = host()
+    if not (fs and fs:IsShown()) then state.silent = false end
+    ns.After(READ_GAP, function()
+        if token ~= reader.token or not reader.active then return end
+        local f = host()
+        if f and f:IsShown() then
+            -- Not quiet: the player opened one in the gap. Stop, close nothing.
+            if not state.silent then return finishRead("stopped: you opened a profession") end
+            if InCombatLockdown() or state.fight then return abortRead("combat") end
+            HideUIPanel(f)
+        end
+        -- The close lands with TRADE_SKILL_CLOSE, which may come late: give
+        -- it a moment before the next one, instead of stopping on "open".
+        local waited = 0
+        local function nextWhenClosed()
+            if token ~= reader.token or not reader.active then return end
+            if waited < CLOSE_WAIT and whyNotNow(reader.source) == "open" then
+                waited = waited + CLOSE_STEP
+                ns.After(CLOSE_STEP, nextWhenClosed, "profession read close wait")
+                return
+            end
+            readNext()
+        end
+        nextWhenClosed()
+    end, "profession read next")
+end
+
+readNext = function()
+    if not reader.active then return end
+    reader.i = reader.i + 1
+    local item = reader.list and reader.list[reader.i]
+    if not item then return finishRead("done") end
+    local why = whyNotNow(reader.source)
+    if why then
+        reader.cur = nil
+        local f = host()
+        if why == "open" and f and f:IsShown() and not state.silent then
+            -- The player's own window: stop without closing it.
+            return finishRead("stopped: you opened a profession")
+        end
+        return abortRead(why)
+    end
+    reader.cur = item
+    reader.phase = "opening"
+    reader.token = reader.token + 1
+    local token = reader.token
+    state.silent = true
+    fireRead()
+    -- UNVERIFIED (T16): OpenTradeSkill opens it (TRADE_SKILL_SHOW shows the
+    -- frame through GameEvent.HandleTradeSkillShow; we park it on show).
+    local ok, opened = pcall(C_TradeSkillUI.OpenTradeSkill, item.id)
+    if not ok or opened == false then
+        state.silent = false
+        noteResult(item, ok and "not opened" or ("error " .. tostring(opened)))
+        ns.After(READ_GAP, function()
+            if token == reader.token then readNext() end
+        end, "profession read skip")
+        return
+    end
+    reader.timer = ns.NewTimer(READ_ARRIVE, function()
+        if token == reader.token and reader.phase == "opening" then abortRead("nothing arrived") end
+    end, "profession read arrive")
+end
+
+local function startRead(source, list)
+    reader.active = true
+    reader.source = source
+    reader.list = list
+    reader.i = 0
+    reader.cur = nil
+    ns.On("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", onInteraction, "profession read interaction")
+    readNext()
+end
+
+-- ok, why, detail. ok with why "nothing" when there is nothing to read.
+local function tryStart(source)
+    local why, detail = whyNotNow(source)
+    if why then return false, why, detail end
+    local list = toRead(source ~= "login")
+    if #list == 0 then
+        reader.last = { at = time(), source = source, result = "nothing to read" }
+        return true, "nothing"
+    end
+    startRead(source, list)
+    return true
+end
+
+local function stopWaiting()
+    if reader.pendingTicker then reader.pendingTicker:Cancel() end
+    reader.pendingTicker = nil
+    reader.pending, reader.pendingWhy, reader.pendingDetail = nil, nil, nil
+end
+
+-- Checks every WAIT_EVERY seconds for a quiet moment (no OnUpdate).
+local function waitFor(source, why, detail)
+    stopWaiting()
+    reader.pending, reader.pendingWhy, reader.pendingDetail = source, why, detail
+    local tries = 0
+    local limit = (source == "login") and WAIT_LOGIN or WAIT_CLICK
+    reader.pendingTicker = ns.NewTicker(WAIT_EVERY, function()
+        tries = tries + 1
+        if reader.active then return end
+        local src = reader.pending
+        if not src then return stopWaiting() end
+        local ok, w, d = tryStart(src)
+        if ok then
+            stopWaiting()
+            fireRead()
+            return
+        end
+        if not WAITABLE[w] or tries >= limit then
+            reader.last = { at = time(), source = src, result = "not read: " .. tostring(w) }
+            stopWaiting()
+            fireRead()
+            return
+        end
+        if w ~= reader.pendingWhy or d ~= reader.pendingDetail then
+            reader.pendingWhy, reader.pendingDetail = w, d
+            fireRead()
+        end
+    end, limit, "profession read wait")
+    fireRead()
+end
+
+-- Reads now, or as soon as it may. source "click" (all crafting professions)
+-- or "login" (only missing / out of date ones). Returns ok, message.
+function Takeover.ReadProfessions(source)
+    source = source or "click"
+    if reader.active then return true end
+    local ok, why, detail = tryStart(source)
+    if ok then
+        if reader.pending then stopWaiting() end
+        if why == "nothing" then
+            fireRead()
+            if source == "click" then return true, "This character has no crafting profession to read." end
+        end
+        return true
+    end
+    if WAITABLE[why] then
+        waitFor(source, why, detail)
+        return true, Takeover.ReadStatusText()
+    end
+    reader.last = { at = time(), source = source, result = "not read: " .. tostring(why) }
+    fireRead()
+    return false, refusalText(why)
+end
+
+-- Recipes.lua saved a scan: the current profession is done.
+ns.Listen("RecipesScanned", function()
+    if reader.active and (reader.phase == "scanning" or reader.phase == "opening") then
+        closeCurrent("saved")
+    end
+end, "profession read saved")
+
+-- The profession is open and settled: now wait for its scan.
+ns.Listen("ProfessionOpened", function()
+    if not (reader.active and reader.phase == "opening") then return end
+    stopTimer()
+    reader.phase = "scanning"
+    local token = reader.token
+    reader.timer = ns.NewTimer(READ_SCAN, function()
+        if token == reader.token and reader.phase == "scanning" then abortRead("scan took too long") end
+    end, "profession read scan")
+end, "profession read opened")
+
+-- After login or a reload, once the world has loaded and settled.
+local function onEnteringWorld()
+    ns.Off("PLAYER_ENTERING_WORLD", onEnteringWorld)
+    if reader.loginTried then return end
+    reader.loginTried = true
+    ns.After(READ_SETTLE, function()
+        if Data.Get("craft.autoRead") == false then
+            reader.last = { at = time(), source = "login", result = "off in settings" }
+            return
+        end
+        if reader.active or reader.pending then return end
+        local ok, why, detail = tryStart("login")
+        if ok then return end
+        if WAITABLE[why] then
+            waitFor("login", why, detail)
+        else
+            reader.last = { at = time(), source = "login", result = "not read: " .. tostring(why) }
+        end
+    end, "profession read login")
+end
+ns.On("PLAYER_ENTERING_WORLD", onEnteringWorld, "profession read world")
+
+ns.Listen("SettingsChanged", function(path, value)
+    if path == "craft.autoRead" and value == false and reader.pending == "login" then
+        stopWaiting()
+        fireRead()
+    end
+end, "profession read setting")
+
+---------------------------------------------------------------------------
 -- Events and signals
 ---------------------------------------------------------------------------
 
 ns.On("TRADE_SKILL_SHOW", function()
+    tsSeen = tsSeen + 1
     if state.open and state.ours then scheduleEval() end
     ns.After(0.2, Takeover.RefreshOverlays, "profession buttons open")
 end, "profession trade skill show")
+
+-- A switch from one open profession to another may come without a new show.
+ns.On("TRADE_SKILL_DATA_SOURCE_CHANGED", function()
+    tsSeen = tsSeen + 1
+end, "profession data source")
 
 ns.On("TRADE_SKILL_CLOSE", function()
     if state.open and state.ours then scheduleEval() end
@@ -777,6 +1460,13 @@ local function onAddonLoaded(_, name)
 end
 ns.On("ADDON_LOADED", onAddonLoaded, "profession addon loaded")
 
+-- The AH opened or closed: overlays wait for (or no longer need) the confirm press.
+ns.Listen("AHOpened", function() Takeover.RefreshOverlays() end, "profession open ah opened")
+ns.Listen("AHClosed", function()
+    Takeover.ClearConfirm()
+    Takeover.RefreshOverlays()
+end, "profession open ah closed")
+
 ns.Listen("PlayerReady", function()
     if C_AddOns.IsAddOnLoaded(BLIZZARD_PROF) then
         installHooks()
@@ -801,7 +1491,7 @@ end, "profession window hidden")
 local function applyOwner()
     local owner = Takeover.Owner()
     ns.Fire("OwnerChanged", "prof", owner)
-    if not state.open then return end
+    if not state.open or state.silent then return end
     if owner == "coffers" and not state.ours then
         if InCombatLockdown() then
             ns.Print("the change applies after this fight, the next time you open a profession.")
@@ -843,6 +1533,36 @@ ns.Probe.Register("prof", function(add)
     for _ in pairs(wantedOpen) do nWanted = nWanted + 1 end
     add("open buttons: %d made, %d attached, %d wanted, %d idle, holder: %s, in combat: %s (T16)",
         #all, nAttached, nWanted, nFree, yesno(holder ~= nil), yesno(InCombatLockdown()))
+    add("direct OpenTradeSkill: present %s, tries %d, worked %d, last %s (%s, %s), fallback to secure overlays: %s%s (T16)",
+        yesno(tradeSkillAPI()), direct.tries, direct.worked, tostring(direct.last), tostring(direct.lastID),
+        direct.lastAt and (tostring(time() - direct.lastAt) .. " s ago") or "never",
+        yesno(direct.broken), direct.why and (" (" .. tostring(direct.why) .. ")") or "")
+    for p, b in pairs(attached) do
+        add("overlay on %s: shown %s, strata %s/%s, level %s over %s, mouse over %s (T16)",
+            tostring(p.esTipTitle or p:GetDebugName()), yesno(b:IsShown()), tostring(b:GetFrameStrata()),
+            tostring(p:GetFrameStrata()), tostring(b:GetFrameLevel()), tostring(p:GetFrameLevel()),
+            yesno(b:IsMouseOver()))
+    end
+    add("quiet read: active %s (%s %s/%s, %s, phase %s), waiting %s (%s %s), silent visit %s, at login %s (T16)",
+        yesno(reader.active), tostring(reader.cur and reader.cur.name), tostring(reader.i),
+        tostring(reader.list and #reader.list or 0), tostring(reader.source), tostring(reader.phase),
+        tostring(reader.pending), tostring(reader.pendingWhy), tostring(reader.pendingDetail),
+        yesno(state.silent), tostring(Data.Get("craft.autoRead") ~= false))
+    local lr = reader.last
+    add("last read: %s", lr and string.format("%s from %s, %s s ago", tostring(lr.result), tostring(lr.source),
+        tostring(time() - (lr.at or time()))) or "none this session")
+    for id, r in pairs(reader.results) do
+        add("read %s (%s): %s from %s, %s s ago (T16)", tostring(r.name), tostring(id), tostring(r.result),
+            tostring(r.source), tostring(time() - (r.at or time())))
+    end
+    for id, e in pairs(profSpells) do
+        if e.craftUI == true then
+            add("profession %s (%s) needs a read: %s", tostring(e.name), tostring(id),
+                tostring(call(Recipes(), "NeedsRead", id) or "no"))
+        end
+    end
+    local why, detail = whyNotNow("login")
+    add("a read could start now: %s%s", why and ("no, " .. why) or "yes", detail and (" (" .. tostring(detail) .. ")") or "")
     for id, e in pairs(profSpells) do
         add("profession %s (%s): spell %s, CanTradeSkillShowCraftingUI %s (T19)",
             tostring(e.name), tostring(id), tostring(e.spellID), tostring(e.craftUI))

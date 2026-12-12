@@ -27,7 +27,8 @@ Made for **WoW: Forever**.
 - Hold Shift for stack prices. Turn any line off in Settings. Nothing is added in combat.
 
 ### Browse and buy
-- Search with Deals only, Usable by me, level range and category filters, and sort by any column.
+- Search with Deals only, Usable by me, category and level range filters. Pick a preset level range or type your own.
+- Sort by any column, including **Lvl**, the level needed to use the item.
 - A 14-day price chart for every item.
 - Buy the cheapest listing with one press. Anything above 120% of the usual price asks you once more first.
 - Commodities show a quote before you confirm. Bids are supported too.
@@ -35,17 +36,20 @@ Made for **WoW: Forever**.
 ### Sell with rules
 - Ready-made rules such as Quick sale, Copper under, Match the market, Patient seller and Clear out, or make your own.
 - Each rule is explained in a plain sentence with an example, so you always know what price you'll post at.
+- Set a **default rule** and rules per item type, so random gear and drops are priced without setting each one. Give an item its own rule only when you want to.
+- See the cheapest listings for an item before you post, and get a warning when a vendor would pay you more.
 - Floors keep you from selling too cheap, and you decide what happens when nobody else is selling.
 - See the deposit and the Auction House cut before you post.
 - **Post next** posts one item per press. Bind it to a key and work through your bags quickly.
 
 ### My auctions
-- Your active, sold and expired auctions in one place, with an alert when you're undercut.
+- Your active, sold and expired auctions in one place, updated as soon as you post, with an alert when you're undercut.
 - **Cancel next undercut** shows the cost before it cancels.
 - **Repost next expired** puts expired items back up at your last price.
 
 ### Recipes for all your characters
-- Each character's recipes and skill levels are saved when it opens a profession, so you can look up an alt's recipes from anywhere.
+- Your professions are read automatically a few seconds after you log in, so your recipes are there without opening a profession first. You can turn this off in Settings.
+- Each character's recipes and skill levels are saved, so you can look up an alt's recipes from anywhere. Log in to an alt once to save its recipes.
 - Profession tabs with skill bars, categories, search, and Can make, Skill-ups, Profitable and Favourites filters. Difficulty colours match the game's, and cooldowns count down.
 - Every recipe shows its reagents (what you have and need), the cost, what it sells for after the Auction House cut, and the profit.
 - Enchants can go on an item you're wearing or one in your bags.

@@ -33,7 +33,7 @@ Data.EXPIRE_DAYS = 180   -- items unseen this long are dropped (unless kept)
 ---------------------------------------------------------------------------
 -- Defaults (plan section 5). Each chunk creates only what it uses.
 -- Chunk 2 (professions) adds:
---   settings.craft = { filters, make, compact }     page filters, compact window spot
+--   settings.craft = { filters, make, compact, autoRead }  page filters, compact window spot, read at login
 --   vendor = { [itemID] = copperEach }              merchant buy prices seen
 --   shopping = { items = { [itemID] = qty },        added by hand
 --                queue = { { recipeID, charKey, count }, ... } }   the craft queue (named fields)
@@ -75,6 +75,12 @@ local DEFAULTS = {
             make = { profit = false, now = false, busy = false },
             -- The compact profession window's spot once moved: { point, x, y }.
             compact = {},
+            -- Read this character's professions quietly after login (Takeover).
+            autoRead = true,
+        },
+        ah = {
+            -- Browse's level range: min / max (nil = no limit), mine = "Up to my level".
+            level = { mine = false },
         },
     },
     looks = { Default = LOOK_DEFAULTS },

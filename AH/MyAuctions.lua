@@ -7,8 +7,12 @@
 -- binding's click of the same kind of button. Nothing here loops or calls a
 -- restricted function from a timer or event.
 --
--- Data: QueryOwnedAuctions runs when the AH opens (only when we own it) and
--- on the Refresh button. OWNED_AUCTIONS_UPDATED is read whenever it fires,
+-- Data: QueryOwnedAuctions runs when the AH opens (only when we own it), on
+-- the Refresh button, and (debounced, through the capped queue) after a post
+-- (AUCTION_HOUSE_AUCTION_CREATED, our Sell / repost presses) or a cancel, so
+-- a burst of posts makes one query. A post shows at once as a "Just posted"
+-- row until the next owned list arrives. OWNED_AUCTIONS_UPDATED is read
+-- whenever it fires, and the page redraws even while another page shows,
 -- so with Blizzard's or DaylightUI's AH we still follow what their window
 -- loads. Undercut = someone else's lowest price each is below ours: from our
 -- own searches this visit (sent through the capped queue on AH open), else
@@ -37,6 +41,8 @@ local SEARCH_CAP = 20           -- own items price-checked per AH visit
 local LOWEST_FRESH = 2 * 3600   -- a captured lowest price counts for undercuts this long
 local END_SLACK = 120           -- seconds of slack around an auction's end time
 local ALERT_GAP = 30            -- seconds between two undercut chat lines
+local REQUERY_DELAY = 1.0       -- quiet seconds after a post / cancel before the owned query
+local OPTIMISTIC_TTL = 60       -- a "Just posted" row the server never confirmed goes after this
 -- NEEDS PARENT DECISION: saving each auction's end time (an extra `endsAt`
 -- field in chars[].auctions.list) lets expiries that happen while you are
 -- logged out be told apart from sales. Off until approved: the saved shape
@@ -78,6 +84,9 @@ local state = {
     lastAlertAt = 0,
     armed = nil,         -- auctionID armed for a paid cancel (second press confirms)
     pendingPost = nil,   -- { loc, dur, qty, price, commodity, row } waiting for a confirm press
+    optimistic = {},     -- "Just posted" rows { itemID, qty, each, at, clock, name, icon, quality, link }
+    querySentAt = nil,   -- time() our last owned query went out
+    querySentClock = nil, -- GetTime() of the same: sub-second, so posts order against it
     visitQueried = false,
     loadedAt = nil,      -- time() of the last owned-auctions read
     rows = {},
@@ -343,6 +352,14 @@ local function rebuild()
     for _, e in ipairs(state.expired) do
         rows[#rows + 1] = { itemID = e.itemID, qty = e.qty or 0, each = e.buyout, status = "expired", entry = e }
     end
+    -- Posts the server has not listed back yet.
+    for i = #state.optimistic, 1, -1 do
+        if now - state.optimistic[i].at > OPTIMISTIC_TTL then table.remove(state.optimistic, i) end
+    end
+    for _, o in ipairs(state.optimistic) do
+        rows[#rows + 1] = { itemID = o.itemID, qty = o.qty, each = o.each, status = "active", optimistic = true,
+            name = o.name, icon = o.icon, quality = o.quality, link = o.link }
+    end
     local slots = bagSlotsByItem()
     local cut = cutPct()
     local n = { active = 0, undercut = 0, sold = 0, soldValue = 0, worth = 0, expired = 0, inBags = 0 }
@@ -350,7 +367,7 @@ local function rebuild()
         describe(r)
         if r.status == "active" then
             r.cheapest, r.known = cheapestFor(r.itemID)
-            r.undercut = (r.each and r.cheapest and r.cheapest < r.each) and true or false
+            r.undercut = (not r.optimistic and r.each and r.cheapest and r.cheapest < r.each) and true or false
             n.active = n.active + 1
             if r.each then n.worth = n.worth + r.each * r.qty end
             if r.undercut and not (r.auctionID and state.cancelling[r.auctionID]) then
@@ -460,20 +477,35 @@ end
 
 local function sendOwnedQuery()
     if not ahOpen() then return end
+    state.querySentAt = time()
+    state.querySentClock = GetTime()
     C_AuctionHouse.QueryOwnedAuctions({
         { sortOrder = Enum.AuctionHouseSortOrder.Name, reverseSort = false },
         { sortOrder = Enum.AuctionHouseSortOrder.Price, reverseSort = false },
     })
 end
 
+local queryHandle -- the owned query waiting in the queue, if any
+
 local function queryOwned()
     if not ahOpen() then return false end
+    -- One waiting owned query is enough.
+    if queryHandle and not queryHandle.sent and not queryHandle.cancelled then return true end
     if ns.Scan.Enqueue then
-        ns.Scan.Enqueue(sendOwnedQuery, "your auctions")
+        queryHandle = ns.Scan.Enqueue(sendOwnedQuery, "your auctions")
     else
         sendOwnedQuery()
     end
     return true
+end
+
+-- After a post or a cancel: one owned query once things go quiet.
+-- Only while Coffers runs the AH: another window's list keeps its own sort.
+local function requeryOwned()
+    if not (ahOpen() and weOwnAH()) then return end
+    ns.Debounce("auctions requery", REQUERY_DELAY, function()
+        if ahOpen() and weOwnAH() then queryOwned() end
+    end, "auctions requery")
 end
 
 -- One price check per own item through the capped queue (AH open only).
@@ -505,6 +537,11 @@ local render, renderTiles -- defined with the page
 
 local function renderIfShown()
     if pageObj and pageObj.frame and pageObj.frame:IsVisible() and render then render() end
+end
+
+-- Tiles, tabs and list follow the data even while another page shows.
+local function renderIfBuilt()
+    if ui and render then render() end
 end
 
 local function refreshAll()
@@ -556,6 +593,16 @@ local function onOwnedUpdated()
     state.byID = newByID
     state.live = list
     state.loadedAt = now
+    -- "Just posted" rows made before our last query went out are in this list
+    -- now. GetTime() stamps (sub-second), strictly before: a post in the same
+    -- second as the query, but after it, keeps its row until the next answer.
+    local sentClock = state.querySentClock
+    if sentClock then
+        for i = #state.optimistic, 1, -1 do
+            local c = state.optimistic[i].clock
+            if c and c < sentClock then table.remove(state.optimistic, i) end
+        end
+    end
     save()
     rebuild()
     if ns.Window.SetStatus then
@@ -563,7 +610,7 @@ local function onOwnedUpdated()
     end
     if first and ahOpen() then searchOwnItems() end
     checkAlerts()
-    renderIfShown()
+    renderIfBuilt()
     ns.Fire("AuctionsUpdated", state.rows)
 end
 
@@ -615,7 +662,20 @@ ns.On("AUCTION_CANCELED", function(_, auctionID)
     local id = num(auctionID)
     if id then state.cancelling[id] = true end
     refreshAll()
+    requeryOwned()
 end, "auctions canceled")
+-- AuctionHouseDocumentation.lua:1114-1123 (payload auctionID; "not used in
+-- the base UI but is included for AddOn ease-of-use").
+ns.On("AUCTION_HOUSE_AUCTION_CREATED", function()
+    requeryOwned()
+end, "auctions created")
+-- A refused post: its "Just posted" row goes (the newest one).
+ns.On("AUCTION_HOUSE_POST_ERROR", function()
+    if #state.optimistic == 0 then return end
+    table.remove(state.optimistic)
+    rebuild()
+    renderIfBuilt()
+end, "auctions post error")
 ns.On("AUCTION_HOUSE_AUCTIONS_EXPIRED", function(_, auctionID)
     local id = num(auctionID)
     if id then state.expiredIDs[id] = true end
@@ -673,12 +733,23 @@ function A.CancelNext()
     A.CancelRow(r)
 end
 
+-- A post we just sent: shown at once, then a debounced owned query.
+local function addOptimistic(itemID, qty, each, r)
+    if not itemID or not qty or qty < 1 then return end
+    state.optimistic[#state.optimistic + 1] = { itemID = itemID, qty = qty, each = each, at = time(),
+        clock = GetTime(), name = r and r.name, icon = r and r.icon, quality = r and r.quality, link = r and r.link }
+    rebuild()
+    renderIfBuilt()
+    requeryOwned()
+end
+
 local function finishRepost(p)
     local e = p.row and p.row.entry
     if e then
         e.qty = (e.qty or 0) - p.qty
         if e.qty <= 0 then removeExpired(e) end
     end
+    if p.row then addOptimistic(p.row.itemID, p.qty, p.price, p.row) end
     -- The post's result comes later; the line says "posting", not "posted".
     ns.Print("posting %s x%d at %s each.", displayName(p.row), p.qty, money(p.price, { style = "letters" }))
     save()
@@ -841,7 +912,12 @@ local function updateRow(row, r)
     c.qty:SetText(tostring(r.qty))
     c.mine:SetMoney(r.each)
     local act, actLabel, actOn = false, nil, true
-    if r.status == "active" then
+    if r.optimistic then
+        c.other:SetMoney(r.cheapest)
+        c.other.esColor = "text"
+        c.time:SetText("new")
+        c.pill:SetPill("Just posted", "accent")
+    elseif r.status == "active" then
         c.other:SetMoney(r.cheapest)
         c.other.esColor = r.undercut and "warn" or "text"
         c.time:SetText(timeLeftText(r, now))
@@ -1193,6 +1269,12 @@ ns.Listen("AHClosed", function()
     renderIfShown()
 end, "auctions ah closed")
 
+-- Sell's posts (AH/Sell.lua fires this right after its post or confirm call).
+ns.Listen("SellPosted", function(p)
+    if type(p) ~= "table" then return end
+    addOptimistic(p.itemID, p.qty, p.each, p)
+end, "auctions sell posted")
+
 ns.Listen("PricesUpdated", function()
     if #state.rows == 0 then return end
     ns.Debounce("auctions prices", 0.5, refreshAll, "auctions prices")
@@ -1234,4 +1316,6 @@ ns.Probe.Register("auctions", function(add)
         tostring(_G.EmberSoulCoffersCancelNextButton ~= nil), tostring(_G.EmberSoulCoffersRepostNextButton ~= nil))
     add("CancelAuction/PostItem run from our presses only: press Cancel next undercut and Repost next expired (T3)")
     add("saving end times: %s (needs approval)", tostring(SAVE_END_TIME))
+    add("just-posted rows: %d; last owned query sent: %s", #state.optimistic,
+        state.querySentAt and date("%H:%M:%S", state.querySentAt) or "-")
 end)
