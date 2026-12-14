@@ -719,6 +719,7 @@ local function onBuyItem()
     S.status = "Buying..."
     startReplyTimer()
     C_AuctionHouse.PlaceBid(l.auctionID, l.buyout)
+    if ns.Ledger and type(ns.Ledger.Expect) == "function" then ns.Ledger.Expect("ahBuy", { copper = l.buyout, itemID = r.itemID, qty = l.qty }) end
     updateBuy()
 end
 
@@ -747,6 +748,7 @@ local function onBid()
     S.status = "Placing your bid..."
     startReplyTimer()
     C_AuctionHouse.PlaceBid(l.auctionID, amount)
+    if ns.Ledger and type(ns.Ledger.Expect) == "function" then ns.Ledger.Expect("ahBuy", { copper = amount, itemID = r.itemID, qty = l.qty, detail = "Bid" }) end
     updateBuy()
 end
 
@@ -775,6 +777,7 @@ local function onBuyCommodity()
         S.status = "Buying..."
         startReplyTimer()
         C_AuctionHouse.ConfirmCommoditiesPurchase(B.itemID, B.qty)
+        if ns.Ledger and type(ns.Ledger.Expect) == "function" then ns.Ledger.Expect("ahBuy", { copper = B.quoteTotal, itemID = B.itemID, qty = B.qty }) end
         -- Cost basis: Prices adds it when COMMODITY_PURCHASED arrives, and
         -- marks this as our own buy so its last-quote fallback skips it.
         call(Prices, "ExpectPurchase", { commodity = true, itemID = B.itemID, qty = B.qty, copper = B.quoteTotal })

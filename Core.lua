@@ -36,7 +36,8 @@ ns.deadReason = nil
 -- Module tables are made here, so any file can keep a local reference at load
 -- time. Files add fields to these tables; never replace them.
 for _, name in ipairs({ "Data", "Theme", "Inv", "Prices", "Scan", "UI", "Charts", "Window",
-                        "Tooltip", "AH", "Welcome", "Options", "Probe", "Craft", "Shopping" }) do
+                        "Tooltip", "AH", "Welcome", "Options", "Probe", "Craft", "Shopping",
+                        "Disenchant", "Ledger", "Mail", "LedgerPage", "Insights", "Overview", "Look" }) do
     ns[name] = ns[name] or {}
 end
 
@@ -610,9 +611,18 @@ ns.RegisterSlash("probe", function(rest)
 end, "print test dumps to paste back; 'probe fail' forces a test error")
 ns.RegisterSlash("ah", function() ns.OpenPage("browse") end, "open the Auction House pages")
 ns.RegisterSlash("settings", function() ns.OpenSettings() end, "open the settings")
+-- Look/Appearance.lua and Gold/LedgerPage.lua register these again with
+-- their own handlers; the help keeps this order.
+ns.RegisterSlash("ledger", function() ns.OpenPage("ledger") end, "open the gold ledger")
 ns.RegisterSlash("look", function()
-    if ns.Welcome.Open then ns.Welcome.Open(1) end
-end, "choose the colour scheme")
+    if ns.Look.Open then return ns.Look.Open() end
+    ns.OpenPage("appearance")
+end, "open Appearance")
+-- The setup window again (scheme, who runs each window, your market); the
+-- only place the market is chosen. /coffers look opened it before 0.3.0.
+ns.RegisterSlash("setup", function()
+    if ns.Welcome and ns.Welcome.Open then ns.Welcome.Open(1) end
+end, "run the setup again (colours, windows, your market)")
 ns.RegisterSlash("reset", function()
     if ns.Window.ResetPosition then
         ns.Window.ResetPosition()
@@ -631,6 +641,8 @@ _G["BINDING_NAME_CLICK EmberSoulCoffersPostNextButton:LeftButton"] = "Post next"
 _G["BINDING_NAME_CLICK EmberSoulCoffersCancelNextButton:LeftButton"] = "Cancel next undercut"
 _G["BINDING_NAME_CLICK EmberSoulCoffersRepostNextButton:LeftButton"] = "Repost next expired"
 _G["BINDING_NAME_CLICK EmberSoulCoffersCraftNextButton:LeftButton"] = "Craft next"
+_G["BINDING_NAME_CLICK EmberSoulCoffersCollectNextButton:LeftButton"] = "Collect next letter"
+_G["BINDING_NAME_CLICK EmberSoulCoffersGoldNextButton:LeftButton"] = "Collect next gold"
 
 ---------------------------------------------------------------------------
 -- AddOns menu (compartment) entry. The client calls these by global name

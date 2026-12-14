@@ -7,11 +7,15 @@
 --
 -- Layers, in order:
 --   1. the brand kit (Nick's EmberSoul UI palette, Cinzel + Inter fonts),
---   2. the player's look (scheme, buttons, custom stops, motion, font size),
+--   2. the player's look (scheme, buttons, custom stops, gradient direction
+--      and strength, opacity, corners, motion, fonts, font size, scale;
+--      set on the Appearance page),
 --   3. overrides from other addons (EmberSoulCoffersAPI.Theme.SetOverride),
 --      in the order each source first called.
 -- Derived tokens (text on coloured buttons, hover tints) are worked out after
 -- the overrides, unless an override sets them itself.
+-- Theme.PaintEdge / Theme.PaintWash paint the window's top edge and its
+-- content wash from gradDir and washAlpha (UI/Window.lua calls them).
 
 local ADDON, ns = ...
 local Theme = ns.Theme
@@ -119,6 +123,23 @@ local MOTION = {
     full = { fadeIn = 0.18, fadeOut = 0.14, slideDist = 10, slideTime = 0.22 },
 }
 
+-- Gradient directions (plan decision 3): the window's top edge and the
+-- content wash run accentA -> accentB this way. Looks saved before 0.3.0
+-- hold "HORIZONTAL" (read as RIGHT) or "VERTICAL" (read as DOWN).
+local DIRS = { RIGHT = "RIGHT", LEFT = "LEFT", DOWN = "DOWN", UP = "UP",
+               HORIZONTAL = "RIGHT", VERTICAL = "DOWN" }
+
+-- A look's dir as RIGHT / LEFT / DOWN / UP (RIGHT when unknown).
+local function normalDir(dir)
+    return DIRS[dir] or "RIGHT"
+end
+Theme.NormalDir = normalDir
+
+-- The content wash at full gradient strength (100): its alpha at the
+-- accentA end; the accentB end fades to WASH_FADE of that.
+local WASH_MAX = 0.18
+local WASH_FADE = 0.25
+
 -- Font size offsets from tokens.fontSize, by role. Heading roles use
 -- tokens.fontHead (Cinzel), the rest tokens.fontBody (Inter).
 Theme.ROLE_OFFSET = { body = 0, number = 0, small = -1, label = -2, head = 2, title = 6, big = 9 }
@@ -208,7 +229,9 @@ local function build()
     -- Look numbers.
     t.bgAlpha = math.max(0, math.min(1, (tonumber(look.opacity) or 95) / 100))
     t.gradStrength = math.max(0, math.min(1, (tonumber(look.strength) or 60) / 100))
-    t.gradDir = look.dir or "HORIZONTAL"
+    t.gradDir = normalDir(look.dir)
+    -- The content wash: none at strength 0, WASH_MAX at 100.
+    t.washAlpha = t.gradStrength * WASH_MAX
     t.corner = RADII[look.corner] and look.corner or "soft"
     local rad = RADII[t.corner]
     t.radiusWindow, t.radiusCard, t.radiusControl = rad.window, rad.card, rad.control
@@ -309,7 +332,8 @@ function Theme.Refresh()
 end
 Theme.Repaint = Theme.Refresh
 
--- Welcome's live recolour: look fields shown but not saved.
+-- A live recolour from look fields shown but not saved (Welcome's scheme
+-- step, Appearance's import preview).
 function Theme.SetPreview(fields)
     preview = fields
     Theme.Refresh()
@@ -319,6 +343,11 @@ function Theme.ClearPreview()
     if not preview then return end
     preview = nil
     Theme.Refresh()
+end
+
+-- True while SetPreview fields are on screen.
+function Theme.IsPreviewing()
+    return preview ~= nil
 end
 
 ---------------------------------------------------------------------------
@@ -439,6 +468,31 @@ function Theme.Gradient(tex, dir, c1, c2, alpha1, alpha2)
     end
     tex:SetColorTexture(c1.r, c1.g, c1.b, a1)
     return false
+end
+
+-- The window's top edge: accentA -> accentB along the horizontal part of
+-- the look's direction (LEFT runs right to left; RIGHT, DOWN and UP run
+-- left to right, as a 2-px line has no vertical part). Safe any time.
+function Theme.PaintEdge(tex)
+    if type(tex) ~= "table" or type(tex.SetColorTexture) ~= "function" then return false end
+    local t = Theme.tokens
+    local dir = (normalDir(t.gradDir) == "LEFT") and "LEFT" or "RIGHT"
+    return Theme.Gradient(tex, dir, t.accentA, t.accentB)
+end
+
+-- The content wash: accentA -> accentB along the look's direction at
+-- tokens.washAlpha, fading towards the accentB end. Clear (alpha 0) when the
+-- gradient strength is 0. Safe any time.
+function Theme.PaintWash(tex)
+    if type(tex) ~= "table" or type(tex.SetColorTexture) ~= "function" then return false end
+    local t = Theme.tokens
+    local a = tonumber(t.washAlpha) or 0
+    if a <= 0 then
+        tex:SetColorTexture(0, 0, 0, 0)
+        return false
+    end
+    a = math.min(1, a)
+    return Theme.Gradient(tex, normalDir(t.gradDir), t.accentA, t.accentB, a, a * WASH_FADE)
 end
 
 ---------------------------------------------------------------------------

@@ -189,6 +189,9 @@ function Prices.Record(itemID, minUnitCopper, qty, seenAt, partial)
         if not partial then p[2] = qty end
     end
 
+    -- How many observations we have (the tooltip's "seen N").
+    r.n = (num(r.n) or 0) + 1
+
     forget(itemID)
     noteChanged(itemID)
     return true
@@ -219,6 +222,12 @@ function Prices.GetLowest(itemID)
     local cur = r and r.cur
     if type(cur) ~= "table" or not cur[1] then return nil end
     return cur[1], cur[3]
+end
+
+-- How many times the item has been seen on the AH (0 if never).
+function Prices.GetSeen(itemID)
+    local r = row(tonumber(itemID))
+    return r and floor(num(r.n) or 0) or 0
 end
 
 -- Listed quantity last seen (0 = nobody was selling), and when.

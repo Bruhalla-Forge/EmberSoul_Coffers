@@ -4,8 +4,11 @@
 -- plain frame: our window's Settings page (registered below, in the nav's
 -- bottom slot), or a UI addon's own frame (EmberSoulCoffersAPI.Settings).
 -- A panel is rounded cards:
---   Auction House window, Profession window, Tooltip lines, Alerts,
---   Colour scheme (and who uses it), Fonts, Window (scale, motion, corners).
+--   left: Auction House window, Profession window, Selling (AH/Rules.lua),
+--         Tooltip lines and the sell-or-vendor margin (Tooltip.lua);
+--   right: Appearance (a link to its page, Look/Appearance.lua), Alerts,
+--          Mailbox (Gold/Mail.lua).
+-- The look controls live on the Appearance page since 0.3.0.
 -- Two columns when every card fits at half the width, one otherwise; it
 -- scrolls when taller than its frame. Changes apply at once, and every
 -- built panel follows the saved data live. Before setup is done a panel
@@ -22,7 +25,6 @@ local TITLE_GAP = 12            -- card heading to its first row
 local ROW_GAP = 8               -- between rows in a card
 local CARD_GAP = 12             -- between stacked cards
 local COL_GAP = 14              -- between the two columns
-local LABEL_W = 110             -- the label column of a labelled row
 local OWNER_NEED = 320          -- the width the AH-owner choices want
 local WHEEL_STEP = 48           -- pixels per mouse-wheel notch
 local BAR_W, BAR_GUTTER = 4, 14 -- scroll track width; room kept for it
@@ -32,19 +34,6 @@ local byParent = {}   -- parent frame -> panel
 local canvas          -- the frame the game's Settings window shows for us
 local category        -- returned by Settings.RegisterCanvasLayoutCategory
 local playerReady = false
-
--- Font choice: saved in the look as fontHead / fontBody, "brand" (Cinzel /
--- Inter) or "game" (the game's font). Theme reads it when it builds the
--- tokens; a UI addon's API override still wins over it.
-
-local TOOLTIP_LINES = {
-    { key = "usual", label = "Usual price", tip = "The middle of the daily lowest prices over the last 14 days." },
-    { key = "lowest", label = "Lowest now", tip = "The lowest price seen in your last search or scan." },
-    { key = "perDay", label = "~Sells per day", tip = "An estimate. Hidden when there is too little data." },
-    { key = "usedIn", label = "Used in recipes", tip = "How many of your saved recipes use it." },
-    { key = "own", label = "You own", tip = "How many you have in bags, bank and on your other characters." },
-    { key = "age", label = "Scan age", tip = "How long ago the price was seen." },
-}
 
 ---------------------------------------------------------------------------
 -- Helpers
@@ -61,82 +50,6 @@ local function profDaylightOn()
     local T = ns.Craft and ns.Craft.Takeover
     if T and type(T.DaylightActive) == "function" then return T.DaylightActive() and true or false end
     return false
-end
-
--- "char" when this character has its own look, else "all".
-local function lookScope()
-    return (Data.LookName() ~= "Default") and "char" or "all"
-end
-
-local function saveLook(fields)
-    if not Data.SaveLook(fields, lookScope()) then Data.SaveLook(fields, "all") end
-end
-
-local function myName()
-    local me = Data.Me and Data.Me()
-    return (type(me) == "table" and me.name) or nil
-end
-
-local function scopeItems(name)
-    return {
-        { value = "all", label = "All my characters" },
-        { value = "char", label = "Just " .. (name or "this character") },
-    }
-end
-
--- Opens the game's colour picker for look stop "a" or "b" (custom scheme).
--- ColorPickerFrame:SetupColorPickerAndShow(info) is V-src
--- (Blizzard_ColorPickerFrame/Mainline/ColorPickerFrame.lua:156).
-local function openPicker(which)
-    local picker = ColorPickerFrame
-    if not (picker and picker.SetupColorPickerAndShow and picker.GetColorRGB) then
-        ns.Print("the game's colour picker is not available.")
-        return
-    end
-    local cur = Data.Look()[which]
-    local r, g, b = 1, 1, 1
-    if type(cur) == "table" then r, g, b = cur[1] or 1, cur[2] or 1, cur[3] or 1 end
-    -- The picker calls swatchFunc on every drag step: save once it settles.
-    local function save(nr, ng, nb)
-        ns.Debounce("settings colour", 0.15, function()
-            saveLook({ [which] = { nr, ng, nb } })
-        end, "settings colour")
-    end
-    picker:SetupColorPickerAndShow({
-        r = r, g = g, b = b,
-        hasOpacity = false,
-        swatchFunc = ns.Guard(function()
-            local nr, ng, nb = picker:GetColorRGB()
-            if type(nr) == "number" then save(nr, ng, nb) end
-        end, "settings colour"),
-        cancelFunc = ns.Guard(function() save(r, g, b) end, "settings colour"),
-    })
-end
-
--- A small colour swatch button for a custom stop.
-local function swatchButton(parent, which, title)
-    local b = CreateFrame("Button", nil, parent)
-    b:SetSize(40, 22)
-    b:RegisterForClicks("AnyUp")
-    UI.Backdrop(b, "control")
-    -- The colour itself: a rounded fill 3 units inside the frame.
-    b.esFill = UI.RoundRect(b, { role = "small", inset = 3, layer = "ARTWORK" })
-    local function paint(self)
-        UI.PaintBackdrop(self, "sunk", nil, self.esHover and "border2" or "border", nil)
-        local stop = Data.ready and Data.Look()[which]
-        if type(stop) == "table" and type(stop[1]) == "number" then
-            self.esFill:Paint({ r = stop[1], g = stop[2] or 0, b = stop[3] or 0, a = 1 })
-        else
-            self.esFill:Paint(which == "a" and "ember" or "soul")
-        end
-    end
-    b.esPaint = paint
-    Theme.Register(b, paint)
-    UI.Script(b, "OnEnter", function(self) self.esHover = true; paint(self) end, "swatch enter")
-    UI.Script(b, "OnLeave", function(self) self.esHover = false; paint(self) end, "swatch leave")
-    UI.Script(b, "OnClick", function() openPicker(which) end, "swatch click")
-    UI.AttachTooltip(b, title, "Click to pick a colour.")
-    return b
 end
 
 ---------------------------------------------------------------------------
@@ -162,21 +75,6 @@ local function addRow(card, height, gap)
     r.esGap = gap or ROW_GAP
     card.esRows[#card.esRows + 1] = r
     return r
-end
-
--- A row with a label in the left column; make(row) returns the control,
--- which sits at LABEL_W. extra(row, control) -> width of anything after it.
-local function addLabelled(card, text, make, extra)
-    local r = addRow(card, 28)
-    local l = UI.Text(r, "small", "text2", { text = text })
-    l:SetPoint("LEFT", r, "LEFT", 0, 0)
-    l:SetPoint("RIGHT", r, "LEFT", LABEL_W - 8, 0)
-    local ctl = make(r)
-    ctl:SetPoint("LEFT", r, "LEFT", LABEL_W, 0)
-    r.esNeed = function()
-        return LABEL_W + ctl:GetWidth() + (extra and extra(r, ctl) or 0)
-    end
-    return r, ctl
 end
 
 -- Places the shown rows (row.esOff hides one) and sets card.esHeight.
@@ -271,31 +169,6 @@ local function buildProfOwnerCard(parent, c)
     return card
 end
 
-local function buildTooltipCard(parent, c)
-    local card = newCard(parent, "Tooltip lines")
-    c.tips = {}
-    local r, first
-    for i, line in ipairs(TOOLTIP_LINES) do
-        local left = (i % 2 == 1)
-        if left then r = addRow(card, 22, 6) end
-        local check = UI.Check(r, line.label, function(_, checked)
-            Data.Set("tooltip." .. line.key, checked and true or false)
-        end, { tooltip = line.label, tooltipBody = line.tip })
-        if left then
-            check:SetPoint("LEFT", r, "LEFT", 0, 0)
-            first = check
-            local a = check
-            r.esNeed = function() return a:GetWidth() end
-        else
-            check:SetPoint("LEFT", r, "CENTER", 0, 0)
-            local a, b = first, check
-            r.esNeed = function() return math.max(a:GetWidth(), b:GetWidth()) * 2 + 24 end
-        end
-        c.tips[line.key] = check
-    end
-    return card
-end
-
 local function buildAlertsCard(parent, c)
     local card = newCard(parent, "Alerts")
     local r = addRow(card, 22)
@@ -308,101 +181,12 @@ local function buildAlertsCard(parent, c)
     return card
 end
 
-local function buildSchemeCard(parent, c)
-    local card = newCard(parent, "Colour scheme")
-    local r = addRow(card, 28)
-    c.scheme = UI.Segmented(r, {
-        { value = "embersoul", label = "EmberSoul" },
-        { value = "class", label = "My class colour" },
-        { value = "custom", label = "Make my own" },
-    }, function(value) saveLook({ scheme = value }) end)
-    c.scheme:SetPoint("LEFT", r, "LEFT", 0, 0)
-    r.esNeed = function() return c.scheme:GetWidth() end
-
-    -- Shown for the class scheme only.
-    c.buttonsRow = addLabelled(card, "Buttons", function(row)
-        c.buttons = UI.Segmented(row, {
-            { value = "ember", label = "Ember" },
-            { value = "class", label = "Class colour" },
-        }, function(value) saveLook({ buttons = value }) end)
-        return c.buttons
-    end)
-
-    -- Shown for the custom scheme only.
-    c.coloursRow = addLabelled(card, "Colours", function(row)
-        c.swatchA = swatchButton(row, "a", "Colour 1")
-        return c.swatchA
-    end, function() return 8 + 40 end)
-    c.swatchB = swatchButton(c.coloursRow, "b", "Colour 2")
-    c.swatchB:SetPoint("LEFT", c.swatchA, "RIGHT", 8, 0)
-
-    c.scopeName = myName()
-    addLabelled(card, "Use it on", function(row)
-        c.scope = UI.Segmented(row, scopeItems(c.scopeName), function(value)
-            -- The look on screen moves with the choice: "all" makes it every
-            -- character's look; "char" gives this character its own copy.
-            if not Data.SaveLook(Data.CopyTable(Data.Look()), value) then
-                ns.Print("this character's own look can't be saved yet.")
-                c.scope:SetValue(lookScope())
-            end
-        end)
-        return c.scope
-    end)
-    return card
-end
-
-local function buildFontsCard(parent, c)
-    local card = newCard(parent, "Fonts")
-    addLabelled(card, "Headings", function(row)
-        c.fontHead = UI.Segmented(row, {
-            { value = "brand", label = "Cinzel" },
-            { value = "game", label = "Game font" },
-        }, function(value) saveLook({ fontHead = value }) end)
-        return c.fontHead
-    end)
-    addLabelled(card, "Text", function(row)
-        c.fontBody = UI.Segmented(row, {
-            { value = "brand", label = "Inter" },
-            { value = "game", label = "Game font" },
-        }, function(value) saveLook({ fontBody = value }) end)
-        return c.fontBody
-    end)
-    addLabelled(card, "Size", function(row)
-        c.fontSize = UI.Stepper(row, { min = 10, max = 18, step = 1, value = 13,
-            onChange = function(v) saveLook({ fontSize = v }) end })
-        return c.fontSize
-    end)
-    return card
-end
-
-local function buildWindowCard(parent, c)
-    local card = newCard(parent, "Window")
-    local pct
-    addLabelled(card, "Scale", function(row)
-        c.scale = UI.Stepper(row, { min = 80, max = 130, step = 5, value = 100,
-            onChange = function(v) saveLook({ scale = v / 100 }) end })
-        pct = UI.Text(row, "small", "textDim", { text = "%" })
-        pct:SetPoint("LEFT", c.scale, "RIGHT", 6, 0)
-        return c.scale
-    end, function() return 6 + pct:GetUnboundedStringWidth() end)
-    addLabelled(card, "Motion", function(row)
-        c.motion = UI.Segmented(row, {
-            { value = "off", label = "Off" },
-            { value = "subtle", label = "Subtle" },
-            { value = "full", label = "Full" },
-        }, function(value) saveLook({ motion = value }) end)
-        return c.motion
-    end)
-    -- Corner rounding of every panel, card and button (look.corner).
-    addLabelled(card, "Corners", function(row)
-        c.corner = UI.Segmented(row, {
-            { value = "sharp", label = "Sharp" },
-            { value = "soft", label = "Soft" },
-            { value = "round", label = "Round" },
-        }, function(value) saveLook({ corner = value }) end)
-        return c.corner
-    end)
-    return card
+-- A card another module builds (same card shape; it keeps itself in step
+-- with the saved data). Looked up now, so load order does not matter;
+-- nil when the module or its builder is missing.
+local function externalCard(module, child)
+    if type(module) ~= "table" or type(module.BuildSettingsCard) ~= "function" then return nil end
+    return module.BuildSettingsCard(child)
 end
 
 local function buildCards(p)
@@ -410,22 +194,29 @@ local function buildCards(p)
     local child = p.esChild
     local owner = buildOwnerCard(child, c)
     local prof = buildProfOwnerCard(child, c)
-    local tips = buildTooltipCard(child, c)
+    -- AH/Rules.lua: Selling (default and item-type rules). Tooltip.lua:
+    -- Tooltip lines and the sell-or-vendor margin. Look/Appearance.lua: a
+    -- link to the Appearance page. Gold/Mail.lua: Mailbox.
+    local selling = externalCard(ns.AH and ns.AH.Rules, child)
+    local tooltip = externalCard(ns.Tooltip, child)
+    local appearance = externalCard(ns.Look, child)
     local alerts = buildAlertsCard(child, c)
-    local scheme = buildSchemeCard(child, c)
-    local fonts = buildFontsCard(child, c)
-    local window = buildWindowCard(child, c)
-    -- AH/Rules.lua builds the Selling card (default and item-type rules)
-    -- and keeps it in sync itself.
-    local rules = ns.AH and ns.AH.Rules
-    local selling = rules and rules.BuildSettingsCard and rules.BuildSettingsCard(child)
-    c.left = { owner, prof, tips, alerts }
-    c.right = { scheme, fonts, window }
-    c.cards = { owner, prof, tips, alerts, scheme, fonts, window }
-    if selling then
-        table.insert(c.left, 3, selling)
-        table.insert(c.cards, 3, selling)
+    local mailbox = externalCard(ns.Mail, child)
+    c.left, c.right, c.cards = {}, {}, {}
+    local function put(list, card)
+        if not card then return end
+        list[#list + 1] = card
     end
+    -- One by one: a missing card is nil, and ipairs would stop there.
+    put(c.left, owner)
+    put(c.left, prof)
+    put(c.left, selling)
+    put(c.left, tooltip)
+    put(c.right, appearance)
+    put(c.right, alerts)
+    put(c.right, mailbox)
+    for _, card in ipairs(c.left) do put(c.cards, card) end
+    for _, card in ipairs(c.right) do put(c.cards, card) end
 end
 
 ---------------------------------------------------------------------------
@@ -623,33 +414,7 @@ local function sync(p)
     if profOwner == "daylight" and not profDaylightOn() then profOwner = nil end
     c.profOwner:SetValue(profOwner)
     c.autoRead:SetChecked(Data.Get("craft.autoRead") ~= false)
-    for key, check in pairs(c.tips) do
-        check:SetChecked(Data.Get("tooltip." .. key) and true or false)
-    end
     c.undercut:SetChecked(Data.Get("alerts.undercut") and true or false)
-
-    local look = Data.Look()
-    c.scheme:SetValue(look.scheme)
-    c.buttons:SetValue(look.buttons)
-    local name = myName()
-    if name ~= c.scopeName then
-        c.scopeName = name
-        c.scope:SetItems(scopeItems(name))
-    end
-    c.scope:SetValue(lookScope())
-    c.buttonsRow.esOff = (look.scheme ~= "class")
-    c.coloursRow.esOff = (look.scheme ~= "custom")
-    c.swatchA.esPaint(c.swatchA)
-    c.swatchB.esPaint(c.swatchB)
-
-    c.fontHead:SetValue(look.fontHead == "game" and "game" or "brand")
-    c.fontBody:SetValue(look.fontBody == "game" and "game" or "brand")
-    c.fontSize:SetValue(tonumber(look.fontSize) or 13)
-    c.scale:SetValue(math.floor((tonumber(look.scale) or 1) * 100 + 0.5))
-    c.motion:SetValue(look.motion or "full")
-    local corner = look.corner
-    if corner ~= "sharp" and corner ~= "round" then corner = "soft" end
-    c.corner:SetValue(corner)
     layout(p)
 end
 
@@ -721,7 +486,7 @@ ns.Listen("PlayerReady", syncShown, "settings player")
 ns.Listen("ThemeChanged", layoutShown, "settings theme")
 
 ---------------------------------------------------------------------------
--- Our window's Settings page (nav bottom slot, where Appearance will join it)
+-- Our window's Settings page (nav bottom slot, under Appearance)
 ---------------------------------------------------------------------------
 
 ns.Window.RegisterPage("settings", {
@@ -851,7 +616,11 @@ ns.Probe.Register("options", function(add)
     end
     add("settings panels built: %d (shown %d), columns: %s", #panels, shown,
         #cols > 0 and table.concat(cols, ", ") or "none")
-    add("colour picker: %s", tostring(ColorPickerFrame ~= nil and ColorPickerFrame.SetupColorPickerAndShow ~= nil))
+    add("cards from other modules: Selling %s, Tooltip lines %s, Appearance %s, Mailbox %s",
+        tostring(type(ns.AH.Rules) == "table" and type(ns.AH.Rules.BuildSettingsCard) == "function"),
+        tostring(type(ns.Tooltip.BuildSettingsCard) == "function"),
+        tostring(type(ns.Look.BuildSettingsCard) == "function"),
+        tostring(type(ns.Mail.BuildSettingsCard) == "function"))
     add("profession window saved: %s, DaylightUI's on (Craft takeover says): %s",
         tostring(Data.Get("owners.prof")), tostring(profDaylightOn()))
     local look = Data.Look()

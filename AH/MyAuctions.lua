@@ -21,7 +21,8 @@
 -- Expired auctions: an auction that vanished at or after its end time this
 -- session, or one the game reported expired. They are kept in the saved list
 -- (status "expired") until reposted; Repost next expired works on the ones
--- that are back in your bags. The mailbox link stays hidden until chunk 3.
+-- that are back in your bags. The Sold tab's "Collect from mailbox" button
+-- shows once the mailbox helper (Gold/Mail.lua) is loaded.
 
 local ADDON, ns = ...
 local UI, Theme, Data = ns.UI, ns.Theme, ns.Data
@@ -714,6 +715,7 @@ function A.CancelRow(r)
     state.armed = nil
     state.cancelling[id] = true
     C_AuctionHouse.CancelAuction(id)   -- restricted: one call, inside this press
+    if ns.Ledger and type(ns.Ledger.Expect) == "function" then ns.Ledger.Expect("ahCancel", { copper = cost, itemID = r.itemID, qty = r.qty }) end
     rebuild()
     renderIfShown()
 end
@@ -744,6 +746,7 @@ local function addOptimistic(itemID, qty, each, r)
 end
 
 local function finishRepost(p)
+    if ns.Ledger and type(ns.Ledger.Expect) == "function" then ns.Ledger.Expect("ahDeposit", { itemID = p.row and p.row.itemID, qty = p.qty }) end
     local e = p.row and p.row.entry
     if e then
         e.qty = (e.qty or 0) - p.qty

@@ -2,7 +2,7 @@
 ## Title: EmberSoul Coffers
 ## Notes: All-in-one gold addon: the Auction House in one window, prices in tooltips, sell rules, full scans, and crafting profit with a craft queue.
 ## Author: ExGadris
-## Version: 0.2.6
+## Version: 0.3.0
 ## IconTexture: Interface\AddOns\EmberSoul_Coffers\Media\logo.png
 ## SavedVariables: EmberSoulCoffersDB
 ## OptionalDeps: DaylightUI, DaylightUI_AuctionHouse
@@ -15,6 +15,7 @@ Data.lua
 Theme.lua
 Inventory.lua
 Prices.lua
+Disenchant.lua
 Scan.lua
 UI\Widgets.lua
 UI\Charts.lua
@@ -32,5 +33,12 @@ Craft\Queue.lua
 Craft\WhatToMake.lua
 Craft\RecipesPage.lua
 Craft\ProfessionWindow.lua
+Gold\Ledger.lua
+Gold\Mail.lua
+Gold\LedgerPage.lua
+Gold\Insights.lua
+Overview.lua
+Look\Share.lua
+Look\Appearance.lua
 Setup\Welcome.lua
 Setup\Settings.lua

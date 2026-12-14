@@ -4,7 +4,8 @@
 --   1. Choose your colour scheme (EmberSoul / My class colour / Make my own).
 --      The setup window recolours live through Theme.SetPreview; nothing is
 --      saved until the last step. "Use it on" all characters or just this
---      one; with class colour, Ember or class-coloured buttons.
+--      one; with class colour, Ember or class-coloured buttons. One line
+--      says the rest of the look is on the Appearance page.
 --   2. Who runs the Auction House window (the DaylightUI line and choice
 --      only when its Auction House module is loaded). When DaylightUI's
 --      profession window is on, the same step also asks who runs the
@@ -30,11 +31,12 @@ local steps = {}  -- the three step frames
 local state       -- the choices being made (fresh each time it opens)
 local finished = false
 
--- Mockup wording, adjusted for chunk 1: the Appearance page arrives in a
--- later chunk, so the scheme lines point at Settings for now.
+-- Mockup wording. The rest of the look (gradient, corners, fonts, motion,
+-- window size) lives on the Appearance page, so the scheme lines point there.
 local TEXT = {
-    lookIntro = "This window changes as you pick. You can change it any time in Settings.",
-    customDesc = "Start from EmberSoul and pick your own colours in Settings.",
+    lookIntro = "This window changes as you pick. You can change it any time on the Appearance page.",
+    customDesc = "Start from EmberSoul and pick your own colours on the Appearance page.",
+    moreLater = "More options later on the Appearance page.",
 }
 
 -- Plain colour words for the "My class colour" line ("Mage blue right now").
@@ -204,6 +206,10 @@ local function buildStep1(p)
         preview()
     end, { value = state.buttons })
     p.esButtons:SetPoint("LEFT", p.esButtonsLabel, "RIGHT", 8, 0)
+
+    -- Under the "Use it on" row (the segment reaches 6 units below its label).
+    local more = UI.Text(p, "small", "textDim", { text = TEXT.moreLater })
+    more:SetPoint("TOPLEFT", useOn, "BOTTOMLEFT", -2, -18)
 end
 
 local function refreshStep1(p)

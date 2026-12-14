@@ -42,7 +42,18 @@ Data.EXPIRE_DAYS = 180   -- items unseen this long are dropped (unless kept)
 --   chars[charKey].prof = { [skillLineID] = {...} } recipe cache, made on demand by Craft/Recipes.lua
 --   chars[charKey].lastProf = skillLineID           last profession opened on this character (Craft/Takeover.lua), set on use, nil until then
 -- All additive: Data.Fill creates them on old saved tables, so no migration.
--- Reserved for chunk 3, not created yet: chars[charKey].money, .ledger, .mailWaiting.
+-- Chunk 3 (gold, mailbox, pages, advisor) adds:
+--   settings.tooltip.advice / vendor / disenchant / seen / deposit   new tooltip lines (Tooltip.lua)
+--   settings.advisor = { mode, pct, fixed }   sell-or-vendor margin: "pct" | "fixed" (copper)
+--   settings.mail = { panel }                 the helper beside the mailbox (Gold/Mail.lua)
+--   settings.overview / settings.ledger = { range }   chart range in days, 0 = All (pages)
+--   client.deposit = { [durIndex] = { rate, at } }    learned AH deposit rates (Tooltip.Deposit)
+--   chars[charKey].money, .moneyAt, .ledger, .mailWaiting   made on demand by Gold/Ledger.lua
+--                                             and Gold/Mail.lua, logged-in character only
+--   markets[mk].items[id].n                   times seen (Prices.Record), no default
+-- All additive again: SCHEMA stays 1, no migration. look.dir may now be
+-- "RIGHT" / "LEFT" / "DOWN" / "UP"; the old "HORIZONTAL" / "VERTICAL" stay
+-- valid (Theme reads them as RIGHT / DOWN), so saved looks are not rewritten.
 ---------------------------------------------------------------------------
 
 local LOOK_DEFAULTS = {
@@ -69,8 +80,15 @@ local DEFAULTS = {
         -- owners.ahChosen / owners.profChosen: true once the player picked that
         -- owner themselves (Settings, Welcome's visible choice, the swap icon).
         -- Not in DEFAULTS: fixOwners (below) reads nil as "never recorded".
-        tooltip = { usual = true, lowest = true, perDay = true, usedIn = true, own = true, age = true },
+        tooltip = { usual = true, lowest = true, perDay = true, usedIn = true, own = true, age = true,
+                    advice = true, vendor = true, disenchant = true, seen = true, deposit = true },
+        -- Tooltip advisor: the AH must beat a vendor by pct % ("pct") or by
+        -- `fixed` copper ("fixed") before it is suggested.
+        advisor = { mode = "pct", pct = 20, fixed = 5000 },
         alerts = { undercut = true },
+        mail = { panel = true },          -- the helper beside the mailbox
+        overview = { range = 14 },        -- gold-over-time chart: 7 | 14 | 30 | 0 (All)
+        ledger = { range = 14 },          -- the Ledger page's range, same values
         ahCutPct = 5,
         ahCutMeasured = false,
         window = { point = "CENTER", x = 0, y = 0, page = "overview", w = 1200, h = 760 },
@@ -98,7 +116,9 @@ local DEFAULTS = {
     ruleGroups = {},
     vendor = {},
     shopping = { items = {}, queue = {} },
-    client = {},   -- facts about this game client (account-wide), e.g. directOpenBlocked
+    client = {     -- facts about this game client (account-wide), e.g. directOpenBlocked
+        deposit = {},   -- [durIndex] = { rate, at }: learned AH deposit rates (Tooltip.Deposit)
+    },
 }
 Data.DEFAULTS = DEFAULTS
 
@@ -368,6 +388,39 @@ function Data.TouchChar()
     c.lastSeen = time()
 end
 
+-- Characters on the current market (c.market == MarketKey() or nil), me
+-- first, then by name. Includes me once Data.CharKey() is known, even before
+-- my table exists (c is nil then). Read-only: never creates a table.
+-- -> { { charKey, name, class (classFile), isMe, c = chars[charKey] or nil }, ... }
+function Data.CharsOnMarket()
+    local out = {}
+    if not db or type(db.chars) ~= "table" then return out end
+    local market = Data.MarketKey()
+    local myKey = Data.CharKey()
+    local function entry(key, c)
+        local name = (type(c) == "table" and type(c.name) == "string" and c.name)
+            or (key == myKey and me.name)
+            or (tostring(key):match("^([^%-]+)")) or tostring(key)
+        local class = (type(c) == "table" and type(c.class) == "string" and c.class)
+            or (key == myKey and me.classFile) or nil
+        return { charKey = key, name = name, class = class, isMe = (key == myKey), c = (type(c) == "table") and c or nil }
+    end
+    if myKey then out[1] = entry(myKey, db.chars[myKey]) end
+    local others = {}
+    for key, c in pairs(db.chars) do
+        if key ~= myKey and type(key) == "string" and type(c) == "table"
+                and (c.market == nil or c.market == market) then
+            others[#others + 1] = entry(key, c)
+        end
+    end
+    table.sort(others, function(a, b)
+        if a.name ~= b.name then return a.name < b.name end
+        return a.charKey < b.charKey
+    end)
+    for i = 1, #others do out[#out + 1] = others[i] end
+    return out
+end
+
 -- The current market's table { lastFullScan, items }, or nil.
 -- create = true makes it (only if CanWrite).
 function Data.Market(create)
@@ -456,6 +509,39 @@ function Data.SaveLook(fields, scope)
     return true
 end
 
+-- Look profiles: "Default" first, then each character's own look by label.
+-- mine = this character uses it. Read-only.
+-- -> { { name = "Default", label = "All characters", isDefault = true, mine },
+--      { name = charKey, label = <character name>, mine }, ... }
+function Data.LookNames()
+    local inUse = Data.LookName()
+    local list = { { name = "Default", label = "All characters", isDefault = true, mine = (inUse == "Default") } }
+    if not db or type(db.looks) ~= "table" then return list end
+    local others = {}
+    for name, look in pairs(db.looks) do
+        if type(name) == "string" and name ~= "Default" and type(look) == "table" then
+            local c = type(db.chars) == "table" and db.chars[name] or nil
+            local label = (type(c) == "table" and type(c.name) == "string" and c.name)
+                or name:match("^([^%-]+)") or name
+            others[#others + 1] = { name = name, label = label, mine = (inUse == name) }
+        end
+    end
+    table.sort(others, function(a, b)
+        if a.label ~= b.label then return a.label < b.label end
+        return a.name < b.name
+    end)
+    for i = 1, #others do list[#list + 1] = others[i] end
+    return list
+end
+
+-- A look table by profile name, or nil. Live and read-only: copy it
+-- (Data.CopyTable) before passing it to SaveLook.
+function Data.GetLook(name)
+    if not db or type(db.looks) ~= "table" or type(name) ~= "string" then return nil end
+    local look = db.looks[name]
+    return type(look) == "table" and look or nil
+end
+
 ---------------------------------------------------------------------------
 -- Time
 ---------------------------------------------------------------------------
@@ -521,6 +607,46 @@ local function pruneItem(items, itemID, row, today, thisWeek, now)
     end
 end
 
+-- Ledger tidy-up (plan section 5): day totals are kept for good; the entry
+-- ring is capped at LEDGER_RING. Only the logged-in character's ledger is
+-- touched, and only parts Gold/Ledger.lua already ignores are removed
+-- (non-table days or sources, empty days, entries past the cap or under a
+-- non-index key), so the Balanced check never moves. Entries inside the
+-- cap stay put even when damaged: Ledger.Recent walks the ring with #list,
+-- so a hole there would hide newer entries.
+Data.LEDGER_RING = 1000
+
+function Data.PruneLedger()
+    if not Data.CanWrite() then return end
+    local c = Data.Char(false)
+    local l = type(c) == "table" and c.ledger or nil
+    if type(l) ~= "table" then return end
+    if type(l.days) == "table" then
+        for day, d in pairs(l.days) do
+            if type(d) ~= "table" then
+                l.days[day] = nil
+            else
+                for src, s in pairs(d) do
+                    if type(s) ~= "table" then d[src] = nil end
+                end
+                if next(d) == nil then l.days[day] = nil end
+            end
+        end
+    end
+    local r = l.recent
+    if type(r) == "table" and type(r.list) == "table" then
+        local cap = Data.LEDGER_RING
+        for i in pairs(r.list) do
+            if type(i) ~= "number" or i < 1 or i > cap or i ~= math.floor(i) then
+                r.list[i] = nil
+            end
+        end
+        local pos = math.floor(tonumber(r.pos) or 0)
+        if pos < 0 or pos > cap then pos = 0 end
+        r.pos = pos
+    end
+end
+
 -- Prunes one market's history across frames. done() runs at the end.
 function Data.PruneMarket(marketKey, done)
     if not Data.CanWrite() then return end
@@ -542,7 +668,10 @@ ns.On("PLAYER_LOGIN", function()
     Data.TouchChar()
     ns.Fire("PlayerReady", me)
     -- Prune a little after login, when nothing else is busy.
-    ns.After(20, function() Data.PruneMarket() end, "Prune start")
+    ns.After(20, function()
+        Data.PruneLedger()
+        Data.PruneMarket()
+    end, "Prune start")
     if Data.ownerReset then
         Data.ownerReset = nil
         ns.After(6, function()
@@ -571,4 +700,11 @@ ns.Probe.Register("data", function(add)
     local chars = 0
     for _ in pairs(db.chars) do chars = chars + 1 end
     add("markets: %d, priced items: %d, characters: %d, look: %s", markets, items, chars, Data.LookName())
+    local names = {}
+    for _, e in ipairs(Data.CharsOnMarket()) do
+        names[#names + 1] = tostring(e.name) .. (e.isMe and "*" or "") .. (e.c and "" or " (no data yet)")
+    end
+    add("characters on this market (* me): %s", #names > 0 and table.concat(names, ", ") or "none")
+    local P = ns.Prices
+    add("Prices.GetSeen: %s, look profiles: %d", tostring(type(P.GetSeen) == "function"), #Data.LookNames())
 end)

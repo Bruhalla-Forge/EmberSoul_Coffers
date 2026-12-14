@@ -166,7 +166,7 @@ local refreshNav, refreshTitleWidgets, refreshSidebars -- defined below
 -- noRemember = true: the window does not save this page as the one to
 -- reopen on (settings.window.page keeps the page before it).
 -- navBottom = true puts a top-level page in the nav's bottom slot, just
--- above the sidebar cards (Settings now, Appearance in a later chunk).
+-- above the sidebar cards (Appearance, order 890, sits above Settings, 900).
 function Window.RegisterPage(id, def)
     if type(id) ~= "string" or type(def) ~= "table" then
         ns.Print("a page was registered without an id or definition; skipped.")
@@ -919,7 +919,18 @@ local function paintWindow(f, t)
         applyPosition()
     end
     UI.PaintBackdrop(f, "bg", t.bgAlpha, "border", nil)
-    Theme.Gradient(f.esEdge, "RIGHT", t.accentA, t.accentB)
+    -- Top edge and content wash follow the look's gradient (Theme.lua).
+    if type(Theme.PaintEdge) == "function" then
+        Theme.PaintEdge(f.esEdge)
+    else
+        Theme.Gradient(f.esEdge, "RIGHT", t.accentA, t.accentB)
+    end
+    if type(Theme.PaintWash) == "function" then
+        Theme.PaintWash(f.esWash)
+        f.esWash:Show()
+    else
+        f.esWash:Hide()
+    end
     local bar = f.esBar
     bar.esGlow:PaintGradient("DOWN", "highlight", "highlight", 0.08, 0)
     f.esEmblemFile = Theme.SetEmblem(bar.esEmblem)
@@ -1061,6 +1072,14 @@ local function build()
     nav.esItems = {}
     f.esNav = nav
 
+    -- Content wash: a faint accent gradient behind the pages, right of the
+    -- nav and between the title and status bars, so it never reaches the
+    -- window's rounded corners. Painted by Theme.PaintWash (clear at
+    -- gradient strength 0).
+    f.esWash = f:CreateTexture(nil, "BACKGROUND", nil, 1)
+    f.esWash:SetPoint("TOPLEFT", nav, "TOPRIGHT", 0, 0)
+    f.esWash:SetPoint("BOTTOMRIGHT", sb, "TOPRIGHT", 0, 0)
+
     -- Content area, group header, and the host for grouped pages.
     local content = CreateFrame("Frame", nil, f)
     content:SetPoint("TOPLEFT", nav, "TOPRIGHT", PAD_X, -PAD_Y)
@@ -1165,6 +1184,18 @@ function Window.Toggle()
         Window.Hide()
     else
         Window.Show()
+    end
+end
+
+-- Plays the opening motion again (Appearance's Replay): the window fades and
+-- slides in from alpha 0, then the current page enters. Uses the motion the
+-- look has now, so "Off" shows nothing moving. No-op while hidden or closing.
+function Window.Replay()
+    if not frame or not Window.IsShown() then return end
+    UI.FadeIn(frame, { dy = T().slideDist })
+    local page = current and pages[current]
+    if page and page.frame and page.frame:IsShown() then
+        UI.Enter({ page.frame })
     end
 end
 

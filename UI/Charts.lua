@@ -722,3 +722,539 @@ function Charts.PriceSeries()
         { key = "usual", label = "usual", color = "textDim", thickness = 1.5, dashed = true, z = 1 },
     }
 end
+
+---------------------------------------------------------------------------
+-- Chunk 3 helpers (Overview, Ledger, Insights). Additive: nothing above
+-- changes. Charts.HBars draws horizontal bars. Charts.RangeChips,
+-- Charts.CharChips and Charts.ScrollArea are small pieces those three
+-- pages share, kept here so the page files stay independent of each other.
+---------------------------------------------------------------------------
+
+local HBAR_ROW_H = 20     -- default row height
+local HBAR_THICK = 6      -- bar thickness (a pill: radius 3)
+local HBAR_GAP = 8        -- label | bar | value
+local HBAR_PAD = 4        -- row edge to text (room for the hover highlight)
+
+local function hbarFormat(v)
+    return UI.FormatMoney(v, { goldOnly = true })
+end
+
+local function paintHBarRow(row)
+    local c = row.esChart
+    local item = row.esItem
+    UI.PaintBackdrop(row.esTrack, "sunk", nil, "line", nil)
+    local color = (item and item.color) or c.esOpts.color or "highlight"
+    UI.PaintBackdropGradient(row.esFill, "RIGHT", color, color, 0.55, 1)
+    Theme.TextColor(row.esValue, (item and item.valueColor) or "text")
+    if row.esOver and c.esOpts.onClick then
+        row.esHi:Paint("rowHover")
+        row.esHi:Show()
+    else
+        row.esHi:Hide()
+    end
+end
+
+local function hbarRow(c, i)
+    local row = c.esRows[i]
+    if row then return row end
+    row = CreateFrame("Button", nil, c)
+    row:RegisterForClicks("AnyUp")
+    row:SetHeight(c.esRowH)
+    row.esChart = c
+    row.esHi = UI.RoundRect(row, { role = "small", sublevel = 1 })
+    row.esHi:Hide()
+    row.esLabel = UI.Text(row, "small", "text2")
+    row.esValue = UI.Text(row, "small", "text", { justify = "RIGHT" })
+    row.esTrack = CreateFrame("Frame", nil, row)
+    row.esTrack:SetHeight(HBAR_THICK)
+    UI.Backdrop(row.esTrack, "pill")
+    row.esFill = CreateFrame("Frame", nil, row.esTrack)
+    row.esFill:SetPoint("TOPLEFT", row.esTrack, "TOPLEFT", 0, 0)
+    row.esFill:SetPoint("BOTTOMLEFT", row.esTrack, "BOTTOMLEFT", 0, 0)
+    row.esFill:SetWidth(HBAR_THICK)
+    UI.Backdrop(row.esFill, "pill")
+    Theme.Register(row, paintHBarRow)
+    -- Our own tooltip first (full label, value, share); TruncTooltip then
+    -- leaves it alone because the row already owns the tooltip.
+    UI.Script(row, "OnEnter", function(self)
+        self.esOver = true
+        paintHBarRow(self)
+        local item = self.esItem
+        if not item then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(tostring(item.label or ""), Theme.Color("text"))
+        local r, g, b = Theme.Color("textDim")
+        local line = item.text or c.esFormat(item.value, item)
+        if valid(item.value) and item.value > 0 and (c.esTotal or 0) > 0 and not c.esOpts.noShare then
+            line = line .. string.format("  (%d%% of the total)", math.floor(item.value * 100 / c.esTotal + 0.5))
+        end
+        GameTooltip:AddLine(line, r, g, b, true)
+        if item.tip then GameTooltip:AddLine(tostring(item.tip), r, g, b, true) end
+        if c.esOpts.onClick and c.esOpts.clickHint then
+            local hr, hg, hb = Theme.Color("highlightHi")
+            GameTooltip:AddLine(c.esOpts.clickHint, hr, hg, hb, true)
+        end
+        GameTooltip:Show()
+    end, "hbars enter")
+    UI.Script(row, "OnLeave", function(self)
+        self.esOver = false
+        paintHBarRow(self)
+        if GameTooltip:GetOwner() == self then GameTooltip:Hide() end
+    end, "hbars leave")
+    UI.Script(row, "OnClick", function(self)
+        if self.esItem and c.esOpts.onClick then c.esOpts.onClick(self.esItem, self) end
+    end, "hbars click")
+    UI.TruncTooltip(row.esLabel, row)
+    c.esRows[i] = row
+    return row
+end
+
+-- Horizontal bars, one row per item, longest value = full bar.
+-- opts = {
+--   height          fixed height: shows the rows that fit and "and N more";
+--                   nil: the chart sizes itself to its rows on SetItems
+--   maxRows         at most this many rows (the last becomes "and N more")
+--   rowHeight       default 20
+--   title           small muted text above the rows
+--   color = token   bar colour (an item's own color wins)
+--   formatValue(value, item) -> text   (default: money, whole gold from 1g)
+--   onClick(item, row), clickHint = text (added to the row tooltip)
+--   emptyText, noShare = true (no "% of the total" in the tooltip)
+-- }
+-- Items: { { key, label, value = number, text = shown value (optional),
+--            color, valueColor, tip }, ... }, sorted by the caller.
+-- Methods: :SetItems(items), :SetTitle(text), :SetEmpty(text),
+--          :GetNeededHeight(). Labels truncate (full text on hover).
+function Charts.HBars(parent, opts)
+    opts = opts or {}
+    local c = CreateFrame("Frame", nil, parent)
+    c.esOpts = opts
+    c.esItems = {}
+    c.esRows = {}
+    c.esRowH = opts.rowHeight or HBAR_ROW_H
+    c.esFormat = opts.formatValue or hbarFormat
+    c.esTop = (opts.title ~= nil) and (HEADER_H + 4) or 0
+    c:SetHeight(opts.height or (c.esTop + c.esRowH))
+
+    c.esTitle = UI.Text(c, "small", "textDim", { text = opts.title })
+    c.esTitle:SetPoint("TOPLEFT", c, "TOPLEFT", 0, 0)
+    c.esTitle:SetPoint("TOPRIGHT", c, "TOPRIGHT", 0, 0)
+    c.esTitle:SetShown(opts.title ~= nil)
+    c.esEmpty = UI.Text(c, "small", "textDim", { text = opts.emptyText or "Nothing yet",
+        wrap = true, justifyV = "TOP" })
+    c.esEmpty:SetPoint("TOPLEFT", c, "TOPLEFT", HBAR_PAD, -c.esTop - 3)
+    c.esEmpty:SetPoint("TOPRIGHT", c, "TOPRIGHT", -HBAR_PAD, -c.esTop - 3)
+    -- "and N more": the hidden items are listed on hover.
+    c.esMore = CreateFrame("Frame", nil, c)
+    c.esMore:SetHeight(c.esRowH)
+    c.esMore:EnableMouse(true)
+    c.esMore.esText = UI.Text(c.esMore, "small", "textDim")
+    c.esMore.esText:SetPoint("LEFT", c.esMore, "LEFT", HBAR_PAD, 0)
+    c.esMore:Hide()
+    UI.AttachTooltip(c.esMore, function() return c.esMoreTitle end, function()
+        local lines = {}
+        for i = c.esShown + 1, #c.esItems do
+            local item = c.esItems[i]
+            lines[#lines + 1] = tostring(item.label or "") .. ": " .. (item.text or c.esFormat(item.value, item))
+        end
+        return table.concat(lines, "\n")
+    end)
+
+    function c:SetTitle(text)
+        self.esTitle:SetText(text or "")
+    end
+    function c:SetEmpty(text)
+        self.esEmpty:SetText(text or "")
+    end
+
+    -- Rows the items need (the "and N more" line counts as one).
+    function c:GetNeededHeight()
+        local n = #self.esItems
+        local rows = n
+        if self.esOpts.maxRows and n > self.esOpts.maxRows then rows = self.esOpts.maxRows end
+        if rows == 0 then
+            local h = math.ceil(self.esEmpty:GetStringHeight() or 0) + 6
+            return self.esTop + math.max(self.esRowH, h)
+        end
+        return self.esTop + rows * self.esRowH
+    end
+
+    function c:esLayout()
+        local W = self:GetWidth() or 0
+        local items = self.esItems
+        local n = #items
+        local rowH = self.esRowH
+        local cap = self.esOpts.maxRows or n
+        if self.esOpts.height then
+            cap = math.min(cap, math.max(0, math.floor(((self:GetHeight() or 0) - self.esTop) / rowH)))
+        end
+        local shown = math.min(n, cap)
+        if shown < n and shown > 0 then shown = shown - 1 end   -- room for the "more" line
+        self.esShown = shown
+        self.esEmpty:SetShown(n == 0)
+
+        -- Texts first, so the columns can be measured.
+        local labelW, valueW, maxV, total = 0, 0, 0, 0
+        for i = 1, n do
+            local v = items[i].value
+            if valid(v) and v > 0 then total = total + v end
+        end
+        self.esTotal = total
+        for i = 1, shown do
+            local row = hbarRow(self, i)
+            local item = items[i]
+            row.esItem = item
+            row.esLabel:SetText(tostring(item.label or ""))
+            row.esValue:SetText(item.text or self.esFormat(item.value, item))
+            labelW = math.max(labelW, row.esLabel:GetUnboundedStringWidth() or 0)
+            valueW = math.max(valueW, row.esValue:GetUnboundedStringWidth() or 0)
+            if valid(item.value) and item.value > maxV then maxV = item.value end
+        end
+        local inner = math.max(0, W - HBAR_PAD * 2)
+        local needV = math.ceil(valueW) + 2
+        valueW = math.min(needV, math.floor(inner * 0.45))
+        labelW = math.min(math.ceil(labelW) + 2, math.floor(inner * 0.45))
+        local trackW = inner - labelW - valueW - HBAR_GAP * 2
+        local showTrack = trackW >= 24
+        if not showTrack then
+            -- No bar: the amount comes first, the label truncates (full text on hover).
+            valueW = math.min(needV, math.max(1, inner - HBAR_GAP - 40))
+            labelW = math.max(1, inner - valueW - HBAR_GAP)
+        end
+
+        for i = 1, shown do
+            local row = self.esRows[i]
+            local item = items[i]
+            local y = -(self.esTop + (i - 1) * rowH)
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", self, "TOPLEFT", 0, y)
+            row:SetPoint("TOPRIGHT", self, "TOPRIGHT", 0, y)
+            row:SetHeight(rowH)
+            row.esLabel:ClearAllPoints()
+            row.esLabel:SetPoint("LEFT", row, "LEFT", HBAR_PAD, 0)
+            row.esLabel:SetWidth(math.max(1, labelW))
+            row.esValue:ClearAllPoints()
+            row.esValue:SetPoint("RIGHT", row, "RIGHT", -HBAR_PAD, 0)
+            row.esValue:SetWidth(math.max(1, valueW))
+            row.esTrack:ClearAllPoints()
+            row.esTrack:SetPoint("LEFT", row, "LEFT", HBAR_PAD + labelW + HBAR_GAP, 0)
+            row.esTrack:SetWidth(math.max(1, trackW))
+            row.esTrack:SetShown(showTrack)
+            local v = item.value
+            if showTrack and valid(v) and v > 0 and maxV > 0 then
+                row.esFill:SetWidth(math.max(HBAR_THICK, math.floor(trackW * v / maxV + 0.5)))
+                row.esFill:Show()
+            else
+                row.esFill:Hide()
+            end
+            row:EnableMouse(true)
+            row:Show()
+            paintHBarRow(row)
+        end
+        for i = shown + 1, #self.esRows do
+            self.esRows[i].esItem = nil
+            self.esRows[i]:Hide()
+        end
+        if shown < n then
+            local more = n - shown
+            self.esMoreTitle = more == 1 and "1 more" or (more .. " more")
+            self.esMore.esText:SetText("and " .. self.esMoreTitle)
+            self.esMore:ClearAllPoints()
+            self.esMore:SetPoint("TOPLEFT", self, "TOPLEFT", 0, -(self.esTop + shown * rowH))
+            self.esMore:SetPoint("TOPRIGHT", self, "TOPRIGHT", 0, -(self.esTop + shown * rowH))
+            self.esMore:Show()
+        else
+            self.esMore:Hide()
+        end
+    end
+
+    function c:SetItems(list)
+        self.esItems = list or {}
+        if not self.esOpts.height then self:SetHeight(self:GetNeededHeight()) end
+        self:esLayout()
+    end
+
+    UI.Script(c, "OnSizeChanged", function(self) self:esLayout() end, "hbars size")
+    -- Font changes move every width: measure again after a theme change.
+    Theme.Register(c, function(self)
+        if not self.esOpts.height then self:SetHeight(self:GetNeededHeight()) end
+        self:esLayout()
+    end)
+    -- Painters run in no set order, so the row texts may still carry the old
+    -- font above; the signal fires after every painter, so measure again.
+    ns.Listen("ThemeChanged", function()
+        if not c.esOpts.height then c:SetHeight(c:GetNeededHeight()) end
+        c:esLayout()
+    end, "hbars theme")
+    return c
+end
+
+-- A row of radio chips (7D / 14D / 30D / All). items = { { value, label,
+-- tooltip, tooltipBody }, ... }. onPick(value) when the player picks one.
+-- Methods: :SetValue(value) (no callback), :GetValue(). The frame sizes
+-- itself; anchor one point.
+function Charts.RangeChips(parent, items, onPick, opts)
+    opts = opts or {}
+    local f = CreateFrame("Frame", nil, parent)
+    f.esChips = {}
+    f.esValue = opts.value
+    f:SetHeight(T().controlHeight)
+    local function layout()
+        local x = 0
+        for _, chip in ipairs(f.esChips) do
+            chip:ClearAllPoints()
+            chip:SetPoint("LEFT", f, "LEFT", x, 0)
+            x = x + chip:GetWidth() + 4
+        end
+        f:SetWidth(math.max(1, x - 4))
+    end
+    for i, item in ipairs(items) do
+        local chip = UI.Chip(f, item.label, function(self)
+            for _, other in ipairs(f.esChips) do
+                if other ~= self then other:SetOn(false) end
+            end
+            f.esValue = self.esValue
+            if onPick then onPick(self.esValue) end
+        end, { radio = true, on = (item.value == f.esValue), tooltip = item.tooltip, tooltipBody = item.tooltipBody })
+        chip.esValue = item.value
+        f.esChips[i] = chip
+    end
+    function f:SetValue(value)
+        self.esValue = value
+        for _, chip in ipairs(self.esChips) do chip:SetOn(chip.esValue == value) end
+    end
+    function f:GetValue() return self.esValue end
+    layout()
+    -- Chips re-measure themselves on a theme change; follow them afterwards.
+    ns.Listen("ThemeChanged", layout, "range chips theme")
+    return f
+end
+
+-- The colour of a character's class (a class file such as "MAGE"), as a
+-- colour table, or the muted text token when unknown.
+function Charts.ClassColor(classFile)
+    if type(classFile) == "string" and not ns.IsSecret(classFile) and C_ClassColor then
+        local ok, c = pcall(C_ClassColor.GetClassColor, classFile)
+        if ok and c and c.r then return { r = c.r, g = c.g, b = c.b, a = 1 } end
+    end
+    return "textDim"
+end
+
+-- Character filter chips: "All" plus one chip per character, each with a
+-- class-coloured dot. onChange(charKey or nil) when the player picks one.
+-- Methods: :SetChars(list) with list = { { charKey, name, class }, ... }
+-- (keeps the pick if that character is still listed, else All);
+-- :SetValue(charKey or nil) (no callback); :GetValue();
+-- :Flow(width) lays the chips left to right, wrapping, and returns the
+-- height; :NaturalWidth() is the width on one line.
+function Charts.CharChips(parent, onChange)
+    local f = CreateFrame("Frame", nil, parent)
+    f.esChips = {}
+    f.esValue = nil
+    local function pick(chip)
+        for _, other in ipairs(f.esChips) do
+            if other ~= chip then other:SetOn(false) end
+        end
+        f.esValue = chip.esKey
+        if onChange then onChange(chip.esKey) end
+    end
+    local all = UI.Chip(f, "All", pick, { radio = true, on = true, tooltip = "All characters",
+        tooltipBody = "Every character on this market." })
+    all.esKey = nil
+    f.esChips[1] = all
+    f.esUsed = 1
+
+    function f:SetChars(list)
+        list = list or {}
+        local found = false
+        for i, ch in ipairs(list) do
+            local chip = self.esChips[i + 1]
+            local color = Charts.ClassColor(ch.class)
+            if not chip then
+                chip = UI.Chip(self, ch.name or ch.charKey, pick, { radio = true, dot = color })
+                self.esChips[i + 1] = chip
+            else
+                chip:SetLabel(ch.name or ch.charKey)
+                chip:SetDot(color)
+            end
+            chip.esKey = ch.charKey
+            UI.AttachTooltip(chip, tostring(ch.name or ch.charKey),
+                ch.isMe and "This character." or "Saved from that character's last visit.")
+            chip:Show()
+            if ch.charKey == self.esValue then found = true end
+        end
+        for i = #list + 2, #self.esChips do self.esChips[i]:Hide() end
+        self.esUsed = #list + 1
+        if not found then self.esValue = nil end
+        self:SetValue(self.esValue)
+    end
+    function f:SetValue(key)
+        self.esValue = key
+        for i = 1, self.esUsed do
+            local chip = self.esChips[i]
+            chip:SetOn(chip.esKey == key)
+        end
+    end
+    function f:GetValue() return self.esValue end
+    function f:NaturalWidth()
+        local w = 0
+        for i = 1, self.esUsed do w = w + self.esChips[i]:GetWidth() + 6 end
+        return math.max(1, w - 6)
+    end
+    function f:Flow(width)
+        local h = T().controlHeight
+        local x, y = 0, 0
+        for i = 1, self.esUsed do
+            local chip = self.esChips[i]
+            local w = chip:GetWidth()
+            if x > 0 and x + w > width then
+                x = 0
+                y = y + h + 6
+            end
+            chip:ClearAllPoints()
+            chip:SetPoint("TOPLEFT", self, "TOPLEFT", x, -y)
+            x = x + w + 6
+        end
+        local total = y + h
+        self:SetHeight(total)
+        return total
+    end
+    return f
+end
+
+-- A vertical scroll area for pages taller than the window. layout(width)
+-- places the page's frames inside area.esChild (anchor them to its TOPLEFT)
+-- and returns the content height. When the content is taller than the
+-- view, layout runs again at the narrower width and a slim bar shows
+-- (wheel, click the track to page, drag the thumb).
+-- Methods: :Relayout() (after content changes), :ScrollTo(offset).
+local SCROLL_GUTTER, SCROLL_BAR_W, SCROLL_STEP = 14, 4, 48
+
+function Charts.ScrollArea(parent, layout)
+    local f = CreateFrame("Frame", nil, parent)
+    local scroll = CreateFrame("ScrollFrame", nil, f)
+    scroll:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
+    scroll:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0)
+    local child = CreateFrame("Frame", nil, scroll)
+    child:SetSize(1, 1)
+    scroll:SetScrollChild(child)
+    f.esScroll, f.esChild = scroll, child
+    f.esOffset, f.esMax, f.esContentH = 0, 0, 0
+
+    local track = CreateFrame("Button", nil, f)
+    track:RegisterForClicks("AnyUp")
+    track:SetPoint("TOPRIGHT", f, "TOPRIGHT", -2, -2)
+    track:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -2, 2)
+    track:SetWidth(SCROLL_BAR_W + 6)
+    track:SetFrameLevel(scroll:GetFrameLevel() + 5)
+    local line = CreateFrame("Frame", nil, track)
+    line:SetPoint("TOP", track, "TOP", 0, 0)
+    line:SetPoint("BOTTOM", track, "BOTTOM", 0, 0)
+    line:SetWidth(SCROLL_BAR_W)
+    UI.Backdrop(line, "pill")
+    local thumb = CreateFrame("Frame", nil, track)
+    thumb:SetWidth(SCROLL_BAR_W)
+    thumb:SetHeight(20)
+    thumb:SetPoint("TOP", line, "TOP", 0, 0)
+    thumb:EnableMouse(true)
+    UI.Backdrop(thumb, "pill")
+    track:Hide()
+
+    local function paintBar()
+        UI.PaintBackdrop(line, "line", nil, nil)
+        UI.PaintBackdrop(thumb, (f.esThumbOver or f.esDrag) and "highlight" or "border2", nil, nil)
+    end
+    Theme.Register(track, paintBar)
+
+    local function placeThumb()
+        local trackH = line:GetHeight() or 0
+        if not f.esBarOn or trackH <= 0 or f.esContentH <= 0 then return end
+        local viewH = f:GetHeight() or 0
+        local th = math.min(trackH, math.max(20, math.floor(trackH * viewH / f.esContentH + 0.5)))
+        local y = 0
+        if f.esMax > 0 then y = (trackH - th) * f.esOffset / f.esMax end
+        thumb:SetHeight(th)
+        thumb:ClearAllPoints()
+        thumb:SetPoint("TOP", line, "TOP", 0, -y)
+        f.esThumbH = th
+    end
+
+    function f:ScrollTo(v)
+        v = math.max(0, math.min(self.esMax or 0, tonumber(v) or 0))
+        self.esOffset = v
+        scroll:SetVerticalScroll(v)
+        placeThumb()
+    end
+
+    local function cursorY()
+        local _, cy = GetCursorPosition()
+        return cy / thumb:GetEffectiveScale()
+    end
+
+    UI.Script(track, "OnClick", function()
+        local top, bottom = thumb:GetTop(), thumb:GetBottom()
+        if not top or not bottom then return end
+        local cy = cursorY()
+        local page = math.max(SCROLL_STEP, (f:GetHeight() or 0) - 40)
+        if cy > top then
+            f:ScrollTo(f.esOffset - page)
+        elseif cy < bottom then
+            f:ScrollTo(f.esOffset + page)
+        end
+    end, "scroll track click")
+
+    -- Dragging the thumb: OnUpdate only while the button is held.
+    local dragUpdate = G(function()
+        local d = f.esDrag
+        if not d then return end
+        local room = (line:GetHeight() or 0) - (f.esThumbH or 20)
+        if room <= 0 then return end
+        f:ScrollTo(d.v + (d.y - cursorY()) * f.esMax / room)
+    end, "scroll thumb drag")
+    local function stopDrag()
+        if not f.esDrag then return end
+        f.esDrag = nil
+        thumb:SetScript("OnUpdate", nil)
+        paintBar()
+    end
+    UI.Script(thumb, "OnMouseDown", function(_, button)
+        if button ~= "LeftButton" then return end
+        f.esDrag = { y = cursorY(), v = f.esOffset }
+        thumb:SetScript("OnUpdate", dragUpdate)
+        paintBar()
+    end, "scroll thumb down")
+    UI.Script(thumb, "OnMouseUp", function() stopDrag() end, "scroll thumb up")
+    UI.Script(thumb, "OnHide", function() stopDrag() end, "scroll thumb hide")
+    UI.Script(thumb, "OnEnter", function() f.esThumbOver = true; paintBar() end, "scroll thumb enter")
+    UI.Script(thumb, "OnLeave", function() f.esThumbOver = false; paintBar() end, "scroll thumb leave")
+    UI.Script(f, "OnMouseWheel", function(_, delta)
+        f:ScrollTo(f.esOffset - delta * SCROLL_STEP)
+    end, "scroll wheel")
+
+    function f:Relayout()
+        local viewW, viewH = self:GetWidth() or 0, self:GetHeight() or 0
+        if viewW < 40 or viewH < 40 then return end
+        child:SetWidth(viewW)
+        local h = layout(viewW) or 0
+        local barOn = h > viewH + 0.5
+        if barOn then
+            child:SetWidth(viewW - SCROLL_GUTTER)
+            h = layout(viewW - SCROLL_GUTTER) or h
+        end
+        child:SetHeight(math.max(1, h))
+        scroll:ClearAllPoints()
+        scroll:SetPoint("TOPLEFT", self, "TOPLEFT", 0, 0)
+        scroll:SetPoint("BOTTOMRIGHT", self, "BOTTOMRIGHT", barOn and -SCROLL_GUTTER or 0, 0)
+        scroll:UpdateScrollChildRect()
+        self.esContentH = h
+        self.esMax = barOn and math.max(0, h - viewH) or 0
+        self.esBarOn = barOn
+        track:SetShown(barOn)
+        -- The wheel is ours only while there is something to scroll.
+        self:EnableMouseWheel(barOn)
+        self:ScrollTo(self.esOffset)
+    end
+
+    UI.Script(f, "OnSizeChanged", function(self) self:Relayout() end, "scroll area size")
+    return f
+end
