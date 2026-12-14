@@ -40,6 +40,7 @@ Data.EXPIRE_DAYS = 180   -- items unseen this long are dropped (unless kept)
 --   shopping = { items = { [itemID] = qty },        added by hand
 --                queue = { { recipeID, charKey, count }, ... } }   the craft queue (named fields)
 --   chars[charKey].prof = { [skillLineID] = {...} } recipe cache, made on demand by Craft/Recipes.lua
+--   chars[charKey].lastProf = skillLineID           last profession opened on this character (Craft/Takeover.lua), set on use, nil until then
 -- All additive: Data.Fill creates them on old saved tables, so no migration.
 -- Reserved for chunk 3, not created yet: chars[charKey].money, .ledger, .mailWaiting.
 ---------------------------------------------------------------------------

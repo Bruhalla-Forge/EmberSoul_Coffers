@@ -8,8 +8,14 @@
 -- only happen out of combat.
 --
 -- On Forever the frame has two faces (Camelot overrides):
---   * "book": the BookPage (no trade skill, e.g. the Professions key with
---     nothing open). Our main window shows its Recipes page instead.
+--   * "book": the BookPage (no trade skill, e.g. the Professions button or
+--     key with nothing open). Inside that press we open the character's
+--     last used crafting profession (chars[charKey].lastProf) or the first
+--     one, so the "craft" face (the compact window) shows every time; the
+--     book stays parked meanwhile. Only with no crafting profession, no
+--     certain press, combat, a blocked direct open, an open that would close
+--     the Auction House, or nothing arriving, our main window shows its
+--     Recipes page instead ("The book opens a profession", below).
 --   * "craft": a trade skill is open. Our compact profession window shows
 --     (Craft/ProfessionWindow.lua), or the main window when the player asked
 --     for the full window.
@@ -104,6 +110,19 @@ local state = {
     daylightNoted = false, -- the DaylightUI line was printed this session
     silent = false,        -- this visit is a quiet read: parked, none of our windows
     fight = false,         -- PLAYER_REGEN_DISABLED seen (it fires before the lockdown)
+    shownAt = nil,         -- GetTime() of the frame's last show (the book open needs this very frame)
+}
+
+-- The book face opening a profession instead (see "The book opens a
+-- profession" below). While until is set, evaluate() shows no book face.
+local BOOK_OPEN_WAIT = 1.5  -- the trade skill must arrive by then, else the Recipes page
+local bookOpen = {
+    untilT = nil,          -- GetTime() limit while our open from the book is on its way
+    token = 0,
+    hooked = false,        -- our post-hook is on ToggleProfessionsBook
+    path = nil,            -- probe: which way the last book show went
+    why = nil,             -- probe: and why
+    at = nil,              -- probe: time() of that
 }
 
 -- Opening from our buttons: the direct call, or the secure fallback.
@@ -459,6 +478,15 @@ local function showMainRecipes(skill)
     call(W, "Show", "recipes")
 end
 
+-- Saves the profession the player last had open on this character
+-- (chars[charKey].lastProf), for the book's open. Never a quiet read's.
+local function rememberProf(skill)
+    if not skill or ns.IsSecret(skill) or state.silent or reader.active then return end
+    if not Data.CanWrite() then return end
+    local c = Data.Char(true)
+    if c and c.lastProf ~= skill then c.lastProf = skill end
+end
+
 local function setMode(mode, skill)
     local prev = state.mode
     state.mode = mode
@@ -468,7 +496,10 @@ local function setMode(mode, skill)
         showMainRecipes(state.lastLive)
     else
         state.shownSkill = skill
-        if skill then state.lastLive = skill end
+        if skill then
+            state.lastLive = skill
+            rememberProf(skill)
+        end
         if prev == "book" then
             -- The compact window takes over from the book's Recipes page.
             state.face = false
@@ -526,6 +557,14 @@ local function evaluate()
     end
     park()   -- re-applies the parked look (no-op in combat)
     local m = currentMode()
+    if m == "book" and bookOpen.untilT then
+        -- Our open from the book is on its way: no face yet (no flash of
+        -- the Recipes page). bookTimeout evaluates again when time is up.
+        if GetTime() < bookOpen.untilT then return end
+        bookOpen.untilT = nil
+    elseif m ~= "book" then
+        bookOpen.untilT = nil
+    end
     if m == "pending" then
         if not state.mode then ns.Debounce("prof pending", PENDING_WAIT, pendingFallback, "profession pending") end
         return
@@ -571,6 +610,7 @@ end
 
 local function onHostShow()
     state.open = true
+    state.shownAt = GetTime()
     -- An open or read at the AH: did it take the AH's place?
     if besideOnShow then besideOnShow() end
     -- A quiet read (or a stopped one arriving late): parked, whoever owns it.
@@ -625,6 +665,12 @@ local function onHostHide()
     state.shownSkill = nil
     state.closing = false
     state.silent = false
+    if bookOpen.untilT and GetTime() < bookOpen.untilT then
+        -- Closed while the Professions button's open was on its way: if it
+        -- still arrives, close it quietly instead of popping up again.
+        reader.lateUntil = bookOpen.untilT
+    end
+    bookOpen.untilT = nil
     if wasOurs and not wasSilent then
         closeOurViews()
         ns.Fire("ProfessionFrameHidden")
@@ -1116,8 +1162,9 @@ end
 -- The game blocked our OpenTradeSkill. From now on the secure spell
 -- overlays, and (persist) never again on this client build: the player
 -- never sees that error twice. Persist only when the call surely ran
--- inside a press of the player's.
-local function markBlocked(why, persist)
+-- inside a press of the player's. quiet: no chat line (the press was the
+-- game's Professions button, where "press the button again" makes no sense).
+local function markBlocked(why, persist, quiet)
     direct.state = "blocked"
     local build = clientBuild()
     if persist and build and Data.db and not Data.readOnly then
@@ -1129,7 +1176,7 @@ local function markBlocked(why, persist)
     if not (f and f:IsShown()) then state.silent = false end
     local first = not direct.broken
     useFallback("blocked: " .. tostring(why))
-    if first then
+    if first and not quiet then
         ns.Print("the game doesn't let addons open professions directly, so Coffers uses each profession's own spell instead. Press the button again.")
     end
 end
@@ -1139,7 +1186,7 @@ end
 -- function: GameEvent.HandleActionBlocked passes arg1 to
 -- AddonTooltip_ActionBlocked(addon)). The function reads "UNKNOWN()" on
 -- Forever, so any refusal for us while the call runs counts.
-local opening = { now = false, blocked = nil, at = nil, sure = false }
+local opening = { now = false, blocked = nil, at = nil, sure = false, quiet = false }
 
 local function onActionRefused(event, addon, fn)
     if addon ~= ADDON then return end
@@ -1148,7 +1195,7 @@ local function onActionRefused(event, addon, fn)
         opening.blocked = how
     elseif opening.at and opening.at == GetTime() and direct.state ~= "blocked" then
         -- Came just after the call returned, in the same frame.
-        markBlocked(how, opening.sure)
+        markBlocked(how, opening.sure, opening.quiet)
         if reader.active and reader.phase == "opening" and reader.source ~= "spell" then abortRead("blocked") end
     end
 end
@@ -1157,18 +1204,19 @@ ns.On("ADDON_ACTION_FORBIDDEN", onActionRefused, "profession open forbidden")
 
 -- The only place that calls OpenTradeSkill, always inside a press of the
 -- player's (an OnClick, or a page shown by one). sure: the press is certain.
--- Returns ok, result, blocked.
-local function callOpen(skillLineID, sure)
+-- quiet: a block prints no chat line. Returns ok, result, blocked.
+local function callOpen(skillLineID, sure, quiet)
     -- Blocked on this client (saved or caught this session): never again.
     if direct.state == "blocked" then return false, "blocked", true end
     opening.now, opening.blocked, opening.at, opening.sure = true, nil, GetTime(), sure and true or false
+    opening.quiet = quiet and true or false
     direct.tries = direct.tries + 1
     local ok, res = pcall(C_TradeSkillUI.OpenTradeSkill, skillLineID)
     opening.now = false
     direct.lastAt, direct.lastID = time(), skillLineID
     if opening.blocked then
         direct.last = opening.blocked
-        markBlocked(opening.blocked, sure)
+        markBlocked(opening.blocked, sure, quiet)
         return false, opening.blocked, true
     end
     direct.last = ok and ("returned " .. tostring(res)) or ("error " .. tostring(res))
@@ -1193,8 +1241,11 @@ local function againText(skillLineID)
     return "Press again to open " .. profName(skillLineID) .. "."
 end
 
--- The direct call. Out of combat, from an ordinary click.
-local function doOpen(skillLineID, onFail)
+-- The direct call. Out of combat, from an ordinary click. sure (default
+-- true): a block is saved for this build; false keeps it to this session.
+-- quiet: a block prints no chat line.
+local function doOpen(skillLineID, onFail, sure, quiet)
+    if sure == nil then sure = true end
     if InCombatLockdown() or state.fight then return false, "After combat" end
     if isLive(skillLineID) then return true end
     if direct.state == "blocked" then
@@ -1211,7 +1262,7 @@ local function doOpen(skillLineID, onFail)
     local seen = tsSeen
     -- UNVERIFIED (T16b): OpenTradeSkill from an ordinary click opens this
     -- character's profession on Forever (it is refused from a timer).
-    local ok, opened, blocked = callOpen(skillLineID, true)
+    local ok, opened, blocked = callOpen(skillLineID, sure, quiet)
     if blocked then return false, againText(skillLineID) end
     if not ok or opened == false then
         -- A profession no longer on this character is not the call's fault.
@@ -2106,6 +2157,132 @@ ns.Listen("PlayerReady", function()
     end
 end, "profession read ready")
 
+---------------------------------------------------------------------------
+-- The book opens a profession: the Professions button or key with no trade
+-- skill open shows the BookPage. Camelot reopens the last trade skill on
+-- later shows (RecastSelectedProfession, Camelot/Blizzard_ProfessionsFrame.lua:91),
+-- so only the first show in a session reaches the book. There, inside the
+-- same press, we open the character's last used crafting profession
+-- (chars[charKey].lastProf) or else the first one, so the compact window
+-- shows every time. Both the micro button (ProfessionMicroButtonMixin:OnClick)
+-- and the TOGGLEPROFESSIONBOOK binding (Bindings_Camelot.xml) call the global
+-- ToggleProfessionsBook (Blizzard_ProfessionsBook_Bootstrap.lua:7); our
+-- post-hook runs after the frame's OnShow and SelectBookPage, still inside
+-- that press. The book stays parked meanwhile (evaluate holds the face).
+-- The Recipes page stays the book's face when there is no crafting
+-- profession, no press, combat, a blocked or broken direct open, an open
+-- that would close the Auction House, or nothing arriving in BOOK_OPEN_WAIT.
+---------------------------------------------------------------------------
+
+local function noteBook(path, why)
+    bookOpen.path, bookOpen.why, bookOpen.at = path, why, time()
+end
+
+-- One of the TOGGLEPROFESSIONBOOK keys is held now (a binding runs on key
+-- down). GetBindingKey (ActionButton.lua:498), IsKeyDown (InputDocumentation.lua).
+local function bookKeyDown()
+    if type(GetBindingKey) ~= "function" or type(IsKeyDown) ~= "function" then return false end
+    local keys = { GetBindingKey("TOGGLEPROFESSIONBOOK") }
+    for _, k in ipairs(keys) do
+        if type(k) == "string" and k ~= "" and not ns.IsSecret(k) then
+            -- "CTRL-SHIFT-P" -> "P"; "SHIFT--" or "-" -> "-".
+            local base = k:match("^.-%-([^%-]+)$") or (k:sub(-1) == "-" and "-") or k
+            local ok, down = pcall(IsKeyDown, base)
+            if ok and not ns.IsSecret(down) and down then return true end
+        end
+    end
+    return false
+end
+
+-- How the player pressed for this show, or nil when no press is certain.
+local function bookPress()
+    if inClick() then return "click" end
+    local now = GetTime()
+    if inputOn and now == lastInput then return "mouse" end
+    if bookKeyDown() then return "key" end
+    return nil
+end
+
+-- The profession to open: the last one used on this character, else the
+-- first crafting one by name. nil when there is none (gathering only).
+local function bookPick()
+    if not next(profSpells) then readProfessions() end
+    local c = Data.Char()
+    local last = type(c) == "table" and c.lastProf or nil
+    local e = last and profSpells[last]
+    if e and e.craftUI == true and Takeover.CanOpen(last) then return last, "last used" end
+    local best
+    for id, p in pairs(profSpells) do
+        if p.craftUI == true and Takeover.CanOpen(id) then
+            if not best or tostring(p.name) < tostring(profSpells[best].name)
+                or (p.name == profSpells[best].name and id < best) then
+                best = id
+            end
+        end
+    end
+    if best then return best, "first crafting profession" end
+    return nil
+end
+
+local function bookTimeout(token)
+    if token ~= bookOpen.token or not bookOpen.untilT then return end
+    bookOpen.untilT = nil
+    noteBook("recipes page", "nothing opened in " .. BOOK_OPEN_WAIT .. " s")
+    scheduleEval()
+end
+
+local function onToggleBook()
+    local f = host()
+    -- A hide (the toggle closed it), or not a show from this very press.
+    if not (f and f:IsShown() and state.open and state.shownAt == GetTime()) then return end
+    if not state.ours or state.silent or reader.active then return end
+    if not (f.BookPage and f.BookPage:IsShown()) then
+        noteBook("game reopened", "a trade skill came back (recast), no book")
+        return
+    end
+    if liveSkill() then return end
+    local function keep(why)
+        bookOpen.untilT = nil
+        noteBook("recipes page", why)
+    end
+    if InCombatLockdown() or state.fight then return keep("combat") end
+    -- As whyNotNow: an open that can't arrive would switch the session to
+    -- the secure overlays (doOpen's check).
+    if type(UnitIsDeadOrGhost) == "function" then
+        local okD, dead = pcall(UnitIsDeadOrGhost, "player")
+        if okD and not ns.IsSecret(dead) and dead then return keep("dead") end
+    end
+    if type(UnitOnTaxi) == "function" then
+        local okT, taxi = pcall(UnitOnTaxi, "player")
+        if okT and not ns.IsSecret(taxi) and taxi then return keep("flying") end
+    end
+    local press = bookPress()
+    if not press then return keep("not inside a press") end
+    if direct.state == "blocked" or direct.broken then
+        return keep("direct open " .. (direct.state == "blocked" and "blocked" or "broken this session"))
+    end
+    if not tradeSkillAPI() then return keep("OpenTradeSkill missing") end
+    if openClosesAH() then return keep("opening would close the auction house") end
+    local skill, how = bookPick()
+    if not skill then return keep("no crafting profession") end
+    bookOpen.token = bookOpen.token + 1
+    local token = bookOpen.token
+    bookOpen.untilT = GetTime() + BOOK_OPEN_WAIT
+    local ok, msg = doOpen(skill, function(text)
+        -- Nothing arrived within OPEN_WAIT: the Recipes page already took over.
+        if token == bookOpen.token then noteBook("recipes page", "open failed: " .. tostring(text)) end
+    end, press == "click", true)   -- a block here: saved only from a certain click; never a chat line
+    if not ok then return keep("open refused: " .. tostring(msg)) end
+    noteBook("opened", string.format("%s (%s, %s, by %s)", profName(skill), tostring(skill), how, press))
+    ns.After(BOOK_OPEN_WAIT + 0.05, function() bookTimeout(token) end, "profession book open wait")
+end
+
+ns.Listen("PlayerReady", function()
+    if bookOpen.hooked or type(ToggleProfessionsBook) ~= "function" then return end
+    bookOpen.hooked = true
+    ns.HookSecure(nil, "ToggleProfessionsBook", onToggleBook, "profession book toggle")
+end, "profession book hook")
+
 -- Safety net for the fit sums: the AH frame hid in the same frame as a
 -- profession show from an open or read at it (besideOnShow / besideOnAHHide).
 -- The profession took the AH's place after all: from now on (saved for this
@@ -2165,6 +2342,8 @@ end, "profession skill lines")
 
 ns.Listen("ProfessionOpened", function(skillLineID)
     if skillLineID then state.lastLive = skillLineID end
+    -- The game's own window counts too (owner "blizzard"); a read never does.
+    if skillLineID and not foreignView() then rememberProf(skillLineID) end
     if state.open and state.ours then scheduleEval() end
 end, "profession opened")
 
@@ -2266,6 +2445,13 @@ ns.Probe.Register("prof", function(add)
         yesno(state.hooked), yesno(state.closing))
     add("main window is the face: %s, opened by us: %s, live skill line: %s, last live: %s, foreign view: %s",
         yesno(state.face), yesno(state.opened), tostring(liveSkill()), tostring(state.lastLive), yesno(foreignView()))
+    local ch = Data.Char()
+    local bookKey = type(GetBindingKey) == "function" and GetBindingKey("TOGGLEPROFESSIONBOOK") or nil
+    add("book show: %s%s, %s; saved last used profession: %s; waiting: %s; Professions key: %s; hook on: %s",
+        tostring(bookOpen.path or "none this session"), bookOpen.why and (" (" .. tostring(bookOpen.why) .. ")") or "",
+        bookOpen.at and (tostring(time() - bookOpen.at) .. " s ago") or "-",
+        tostring(type(ch) == "table" and ch.lastProf or "none"), yesno(bookOpen.untilT ~= nil),
+        tostring(bookKey or "none"), yesno(bookOpen.hooked))
     local nAttached, nWanted, nFree = 0, 0, #free
     for _ in pairs(attached) do nAttached = nAttached + 1 end
     for _ in pairs(wantedOpen) do nWanted = nWanted + 1 end
