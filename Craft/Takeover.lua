@@ -47,12 +47,16 @@
 --   * We never park while DaylightUI's profession window is on (one line).
 --   * If combat is on when the frame opens, Blizzard's window is left alone.
 --   * Every park records an undo, so the fail-safe hands the frame back; the
---     overlays have an undo too.
+--     overlays have an undo too. Handing back also puts back the widths of
+--     Blizzard's Create / Create All buttons (they fit their text while parked).
+--   * While the game runs the window, a small Coffers button on its title bar
+--     switches back to ours (updateSwapBack).
 --
 -- API (contract 8): Takeover.Owner(), DaylightActive(), UseGameWindow(),
 -- Close(), IsOpen(), IsParked(), Mode(), AttachOpen(placeholder, skillLineID),
 -- DetachOpen(placeholder), SetSpellAttributes(button, spellID), CanOpen(id).
 -- Extras: FullWindow() (the compact window's "Full window" link),
+-- UseCoffersWindow() (the Coffers button on the game's window),
 -- SpellFor(skillLineID), RefreshOverlays(), Open(skillLineID, onFail, confirmKey),
 -- NeedsConfirm(), OpenClosesAH(), NoteOpenAtAH(), IsArmed(confirmKey, skillLineID), ClearConfirm(), ConfirmText(id),
 -- DirectOpenBroken(), ReadProfessions(source, preferID), ReadState(), ReadStatusText(),
@@ -90,6 +94,7 @@ local state = {
     parked = false,
     undo = nil,            -- ns.AddUndo handle while parked
     savedScale = nil,
+    savedWidths = nil,     -- Create / Create All widths before parking (restoreWidths)
     mode = nil,            -- "book" | "craft" while ours
     shownSkill = nil,      -- skill line our craft view shows
     lastLive = nil,        -- last skill line that was open on this character
@@ -128,6 +133,7 @@ local abortRead            -- abortRead(why), defined with the reader
 local whyNotNow            -- whyNotNow(source), defined with the reader
 local beginSpellRead       -- beginSpellRead(skillLineID), defined with the reader
 local besideOnShow         -- besideOnShow(), defined with the beside-the-AH sums
+local updateSwapBack       -- updateSwapBack(), defined with the game window's Coffers button
 local readWish = {}        -- placeholder -> true: its overlay reads (Read <profession>)
 
 -- Small helper: call a function on another module if it exists yet.
@@ -299,6 +305,81 @@ end
 -- Parking (the AH method)
 ---------------------------------------------------------------------------
 
+-- Blizzard's Create and Create All buttons size themselves to their text
+-- (UIButtonFitToTextBehaviorMixin:FitToText, SecureUIPanelTemplates.lua:88-92)
+-- and never get narrower again (fitTextCanWidthDecrease false,
+-- ThreeSliceButtonTemplate.xml:63). Measured while the frame is parked at
+-- PARK_SCALE, their text reads far too wide, so after a parked visit Create
+-- All stretched across the screen (0.2.3). park() notes their widths and
+-- restoreFrame() puts them back, then fits them to their text again once
+-- the frame is drawn at its own scale.
+local FIT_BUTTONS = { "CreateButton", "CreateAllButton" }
+local FIT_DEFAULT_W = 80    -- CreateControls' SetWidth(80) (Blizzard_ProfessionsCrafting.lua:253, 259)
+local FIT_MAX_W = 400       -- wider than this is a parked measurement, never a real one
+
+local function fitButtons()
+    local f = host()
+    local page = f and f.CraftingPage
+    local out = {}
+    if type(page) ~= "table" then return out end
+    for _, key in ipairs(FIT_BUTTONS) do
+        local b = page[key]
+        if type(b) == "table" and type(b.GetWidth) == "function" and type(b.SetWidth) == "function" then
+            out[key] = b
+        end
+    end
+    return out
+end
+
+local function saneWidth(w)
+    if w == nil or ns.IsSecret(w) or type(w) ~= "number" or w ~= w or w <= 0 or w > FIT_MAX_W then return nil end
+    return w
+end
+
+-- Out of combat, before the frame shrinks.
+local function noteWidths()
+    local saved = {}
+    for key, b in pairs(fitButtons()) do
+        saved[key] = saneWidth(b:GetWidth()) or FIT_DEFAULT_W
+    end
+    state.savedWidths = saved
+end
+
+-- A frame after the scale is back: fit each button to its text (as
+-- FitToText does: never narrower), but never to a parked measurement.
+local function refitButtons()
+    if state.parked or InCombatLockdown() then return end
+    for _, b in pairs(fitButtons()) do
+        if type(b.GetTextWidth) == "function" then
+            local ok, tw = pcall(b.GetTextWidth, b)
+            local pad = tonumber(b.fitTextWidthPadding) or 0
+            local want = ok and saneWidth(tw) and saneWidth(tw + pad) or nil
+            local cur = saneWidth(b:GetWidth())
+            if not cur then
+                -- Re-inflated after our restore (FitToText never shrinks): repair it.
+                b:SetWidth(math.max(FIT_DEFAULT_W, want or FIT_DEFAULT_W))
+            elseif want and want > cur then
+                b:SetWidth(want)
+            end
+        end
+    end
+end
+
+local function restoreWidths()
+    local saved = state.savedWidths
+    state.savedWidths = nil
+    for key, b in pairs(fitButtons()) do
+        local w = saved and saved[key]
+        local cur = saneWidth(b:GetWidth())
+        if w then
+            b:SetWidth(w)
+        elseif not cur then
+            b:SetWidth(FIT_DEFAULT_W)
+        end
+    end
+    if not ns.dead then ns.After(0, refitButtons, "profession buttons refit") end
+end
+
 -- Hands the frame back. Plain code: the fail-safe undo runs it after we are off.
 local function restoreFrame()
     state.parked = false
@@ -307,6 +388,7 @@ local function restoreFrame()
     f:SetScale(state.savedScale or 1)
     f:SetAlpha(1)
     f:EnableMouse(true)
+    restoreWidths()
 end
 
 local function applyParked()
@@ -327,9 +409,11 @@ local function park()
     end
     state.savedScale = f:GetScale()
     if not state.savedScale or state.savedScale <= PARK_SCALE then state.savedScale = 1 end
+    noteWidths()
     applyParked()
     state.parked = true
     state.undo = ns.AddUndo("unpark ProfessionsFrame", restoreFrame, true)
+    if updateSwapBack then updateSwapBack() end   -- our button on it goes away while parked
 end
 
 -- Unparks now or after combat ("prof park": a newer unpark replaces a queued
@@ -418,6 +502,7 @@ local function handBack()
     closeOurViews()
     unpark()
     ns.Fire("ProfessionFrameHidden")
+    if updateSwapBack then updateSwapBack() end
 end
 
 local function pendingFallback()
@@ -527,6 +612,7 @@ local function onHostShow()
         park()
         scheduleEval()
     end
+    if updateSwapBack then updateSwapBack() end
 end
 
 local function onHostHide()
@@ -608,15 +694,86 @@ function Takeover.FullWindow()
     end
 end
 
--- The swap icon: the game's own profession window from now on.
+-- The swap icon (after its confirm): the game's own profession window from
+-- now on. A real choice of the player's (owners.profChosen).
 function Takeover.UseGameWindow()
     local parkedInCombat = state.parked and InCombatLockdown()
+    Data.Set("owners.profChosen", true)
     Data.Set("owners.prof", "blizzard")   -- SettingsChanged hands the frame back
     if parkedInCombat then
-        ns.Print("the game's profession window opens from now on (it shows once this fight ends). Switch back in Settings.")
+        ns.Print("the game's profession window opens from now on (it shows once this fight ends). Switch back with the Coffers button on its title bar, or in Settings.")
     else
-        ns.Print("the game's profession window opens from now on. Switch back in Settings.")
+        ns.Print("the game's profession window opens from now on. Switch back with the Coffers button on its title bar, or in Settings.")
     end
+end
+
+-- The Coffers button on the game's window: our window from now on, and
+-- right away (after the fight in combat). A real choice too.
+function Takeover.UseCoffersWindow()
+    Data.Set("owners.profChosen", true)
+    Data.Set("owners.prof", "coffers")    -- SettingsChanged takes the frame (applyOwner)
+    if Takeover.DaylightActive() then
+        ns.Print("Daylight UI's profession window is on, so it runs your professions. Turn it off in Daylight UI's options to use Coffers there.")
+    end
+end
+
+---------------------------------------------------------------------------
+-- The "back to Coffers" button on the game's profession window
+---------------------------------------------------------------------------
+-- Our own child of ProfessionsFrame, made the first time the frame shows
+-- with the game running professions, out of combat. It sits left of the
+-- close button on the title bar (PortraitFrameTemplate's CloseButton; Camelot
+-- puts nothing else there: Camelot/Blizzard_ProfessionsFrame.xml). Shown
+-- and hidden out of combat only: ProfessionsFrame may be protected (T18).
+
+local swapBack     -- the button once made
+
+-- Shown while the game runs this visit's profession window: the player picked
+-- the game (or DaylightUI while it is off), Welcome is done, and the frame
+-- is not parked by us.
+local function wantSwapBack()
+    local f = host()
+    if not (f and f:IsShown()) or state.ours or state.parked then return false end
+    local want = wanted()
+    if not want then return false end
+    return Takeover.Owner() == "blizzard"
+end
+
+local function makeSwapBack(f)
+    if swapBack then return swapBack end
+    local b = UI.IconButton(f, ns.Theme.EMBLEM_PNG, "Use the EmberSoul Coffers profession window",
+        function()
+            Takeover.UseCoffersWindow()   -- in combat applyOwner says it waits for the fight
+        end, { kind = "normal", size = 22, iconSize = 16, keepColor = true,
+               desc = "Coffers' profession window opens from now on. Switch back with its swap icon, or in Settings." })
+    if type(ns.Theme.SetEmblem) == "function" and b.esIcon then ns.Theme.SetEmblem(b.esIcon) end
+    b:Hide()
+    local close = f.CloseButton
+    if type(close) == "table" and type(close.GetObjectType) == "function" then
+        b:SetPoint("RIGHT", close, "LEFT", -2, 0)
+        b:SetFrameLevel(math.min(10000, (close:GetFrameLevel() or 1) + 1))
+    else
+        b:SetPoint("TOPRIGHT", f, "TOPRIGHT", -30, -1)
+    end
+    swapBack = b
+    ns.AddUndo("hide profession swap-back button", function() b:Hide() end, true)
+    return b
+end
+
+-- Shows or hides it to suit the owner. Out of combat now, else after the fight.
+updateSwapBack = function()
+    if ns.dead then return end
+    if InCombatLockdown() then
+        ns.AfterCombat(updateSwapBack, "prof swapback", "profession swap-back button")
+        return
+    end
+    local show = wantSwapBack()
+    if show and not swapBack then
+        local f = host()
+        if not f then return end
+        if not ns.Call(makeSwapBack, "profession swap-back button build", f) then return end
+    end
+    if swapBack then swapBack:SetShown(show and true or false) end
 end
 
 ---------------------------------------------------------------------------
@@ -2047,17 +2204,25 @@ end, "profession window hidden")
 -- Owner changes (Settings, Welcome finishing)
 ---------------------------------------------------------------------------
 
-local function applyOwner()
+-- Takes the open frame for Coffers (or hands it back) to suit the owner.
+-- Out of combat; in combat it runs again once the fight ends.
+local function takeOrHandBack()
+    if not state.open or state.silent then
+        updateSwapBack()
+        return
+    end
     local owner = Takeover.Owner()
-    ns.Fire("OwnerChanged", "prof", owner)
-    if not state.open or state.silent then return end
     if owner == "coffers" and not state.ours then
         if InCombatLockdown() then
-            ns.Print("the change applies after this fight, the next time you open a profession.")
+            ns.AfterCombat(takeOrHandBack, "prof owner", "profession owner after combat")
             return
         end
         local f = host()
-        if foreignView() or (f and parkedByOther(f)) then return end
+        if not (f and f:IsShown()) then return end
+        if foreignView() or (f and parkedByOther(f)) then
+            updateSwapBack()
+            return
+        end
         state.ours, state.decided = true, true
         state.mode = nil
         park()
@@ -2065,6 +2230,16 @@ local function applyOwner()
     elseif owner ~= "coffers" and state.ours then
         handBack()
     end
+    updateSwapBack()
+end
+
+local function applyOwner()
+    local owner = Takeover.Owner()
+    ns.Fire("OwnerChanged", "prof", owner)
+    if state.open and not state.silent and owner == "coffers" and not state.ours and InCombatLockdown() then
+        ns.Print("the change applies once this fight ends.")
+    end
+    takeOrHandBack()
 end
 
 ns.Listen("SettingsChanged", function(path)
@@ -2072,6 +2247,10 @@ ns.Listen("SettingsChanged", function(path)
 end, "profession owner setting")
 
 ns.Listen("SetupDone", function() applyOwner() end, "profession setup done")
+
+ns.Listen("ThemeChanged", function()
+    if swapBack and swapBack.esIcon then ns.Theme.SetEmblem(swapBack.esIcon) end
+end, "profession swap-back emblem")
 
 ---------------------------------------------------------------------------
 -- Probe (read-only): T16, T18, T19 facts.
@@ -2159,4 +2338,13 @@ ns.Probe.Register("prof", function(add)
     add("point: %s %s %s %s %s (does the panel manager move it? T18)", tostring(point),
         tostring(rel and rel.GetName and rel:GetName()), tostring(relPoint), tostring(x), tostring(y))
     add("in UIPanelWindows: %s", yesno(UIPanelWindows and UIPanelWindows["ProfessionsFrame"]))
+    local widths = {}
+    for key, b in pairs(fitButtons()) do
+        local w = b:GetWidth()
+        widths[#widths + 1] = string.format("%s %s (saved %s)", key, ns.IsSecret(w) and "?" or tostring(math.floor((w or 0) + 0.5)),
+            tostring(state.savedWidths and state.savedWidths[key] or "-"))
+    end
+    add("Create buttons: %s; Coffers button on the game's window: %s",
+        #widths > 0 and table.concat(widths, ", ") or "not made yet",
+        swapBack and (swapBack:IsShown() and "shown" or "hidden") or "not made yet")
 end)

@@ -224,8 +224,10 @@ local function buildOwnerCard(parent, c)
           disabled = not daylight },
         { value = "blizzard", title = "The game's own window", desc = "Blizzard's window, with our prices added." },
     }, function(value)
-        -- Takeover hears SettingsChanged and announces the effective owner.
+        -- A player's pick (SetValue never calls this). Takeover hears
+        -- SettingsChanged and announces the effective owner.
         Data.Set("owners.ah", value)
+        Data.Set("owners.ahChosen", true)
     end, { height = 52, gap = 6 })
     c.owner:SetPoint("TOPLEFT", r, "TOPLEFT", 0, 0)
     c.owner:SetPoint("TOPRIGHT", r, "TOPRIGHT", 0, 0)
@@ -248,8 +250,10 @@ local function buildProfOwnerCard(parent, c)
           disabled = not daylight },
         { value = "blizzard", title = "The game's own window", desc = "Blizzard's window. EmberSoul Coffers still saves your recipes." },
     }, function(value)
-        -- Craft/Takeover.lua hears SettingsChanged and announces the owner.
+        -- A player's pick (SetValue never calls this). Craft/Takeover.lua
+        -- hears SettingsChanged and announces the owner.
         Data.Set("owners.prof", value)
+        Data.Set("owners.profChosen", true)
     end, { height = 52, gap = 6 })
     c.profOwner:SetPoint("TOPLEFT", r, "TOPLEFT", 0, 0)
     c.profOwner:SetPoint("TOPRIGHT", r, "TOPRIGHT", 0, 0)

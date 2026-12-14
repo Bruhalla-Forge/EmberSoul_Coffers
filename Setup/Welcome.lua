@@ -428,8 +428,11 @@ local function finish()
     if not Data.SaveLook(fields, state.scope) then
         Data.SaveLook(fields, "all")   -- no character key yet: fall back to all characters
     end
+    -- Step 2 was on screen, so its choices count as the player's own.
+    Data.Set("owners.ahChosen", true)
     Data.Set("owners.ah", state.owner)   -- Takeover announces OwnerChanged
     if steps[2] and steps[2].esProfAsked then
+        Data.Set("owners.profChosen", true)
         Data.Set("owners.prof", state.profOwner)   -- Craft/Takeover announces it
     end
     if not wasDone then Data.FinishSetup() end

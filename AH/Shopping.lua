@@ -5,8 +5,13 @@
 -- ns.Craft.Cost) plus items added by hand (db.shopping.items[itemID] = qty).
 --
 -- Pieces:
---   * Shopping.GetList / Total / Add / Remove / Clear / AddMissing /
---     BuyMissing / CopyText.
+--   * Shopping.GetList / Total / Add / Remove / Clear / ClearAll /
+--     AddMissing / BuyMissing / CopyText.
+--   * Taking items off: each row's remove button (and right-click on the
+--     Browse panel) and "Clear list" (a second press past a few rows). The
+--     hand-added count goes (saved); the queue's part is hidden for this
+--     session until the queue needs more of it or the player adds the item
+--     again. The craft queue itself is never changed here.
 --   * The Browse panel (Shopping.BuildPanel, placed by AH/Browse.lua where
 --     its results card sits): the list, "Search them all" (one search per
 --     item through the search queue, ns.Scan.Enqueue) and "Buy next".
@@ -36,6 +41,7 @@ local TIMES = " \195\151 "        -- " × "
 local MIDDOT = " \194\183 "       -- " · "
 local POP_ROWS = 6                -- rows in the popover (mockup)
 local POP_WIDTH = 460
+local POP_X = 26                  -- the popover rows' remove button column (18 + gap)
 local SEARCH_IDLE = 20            -- seconds without an answer: the search run ends
 local KEYS_WATCH = 10             -- seconds we note events after a key search (T26)
 
@@ -52,6 +58,7 @@ local S = {
     queue = {},         -- itemID -> { need, ids }: the whole queue's need (built with the list)
     own = {},           -- "charKey#recipeID" -> { [itemID] = need }: each queued recipe's share
     skip = {},          -- itemID -> true: nothing to buy there on this AH visit
+    dropped = {},       -- itemID -> count: queue need the player took off the list (this session)
     current = nil,      -- itemID Buy next works on
     search = nil,       -- { total, done, waiting = { [itemID] = true }, handles, timer }
     keys = nil,         -- T26: { at, count, events = { name, ... } }
@@ -269,6 +276,16 @@ local function build()
         local have = haveRow(r)
         local qMissing = max(0, r.queueNeed - have)
         local qLeft = max(0, qMissing - pendingLeft(r.itemID, have))
+        -- Taken off the list by the player: hide that much of the queue's
+        -- part. Only more queue need (or asking again) brings it back.
+        local drop = S.dropped[r.itemID]
+        if drop then
+            if qLeft <= 0 then
+                S.dropped[r.itemID] = nil   -- nothing left to hide
+            else
+                qLeft = max(0, qLeft - drop)
+            end
+        end
         local need = qLeft + r.manualQty
         if need > 0 then
             r.have = have
@@ -291,6 +308,11 @@ local function build()
             n = n + 1
             total = total + (r.cost or 0)
         end
+    end
+    -- Drops for items the queue no longer needs at all.
+    for id in pairs(S.dropped) do
+        local r = byID[id]
+        if not r or r.queueNeed <= 0 then S.dropped[id] = nil end
     end
     table.sort(list, byCost)
     S.list, S.byID, S.total, S.count = list, newByID, total, n
@@ -330,16 +352,34 @@ function Shopping.Add(itemID, qty)
     itemID = floor(itemID)
     s.items[itemID] = (tonumber(s.items[itemID]) or 0) + floor(qty)
     S.skip[itemID] = nil
+    S.dropped[itemID] = nil   -- asked for again
     changed()
     return true
 end
 
--- Removes what was added by hand for an item.
+-- Takes an item off the list: what was added by hand (saved), and the
+-- queue's part as it stands now (this session; the queue itself is not
+-- touched). It stays off until the queue needs more of it, or the player
+-- adds it again (Add, "Add to shopping list", "Buy missing").
+-- Returns true when the list changed.
 function Shopping.Remove(itemID)
     itemID = tonumber(itemID)
+    if not itemID or not Data.db then return false end
+    Shopping.GetList()
+    local r = S.byID[itemID]
+    local did = false
     local s = shop()
-    if not itemID or not s or not Data.CanWrite() or s.items[itemID] == nil then return false end
-    s.items[itemID] = nil
+    if s and Data.CanWrite() and s.items[itemID] ~= nil then
+        s.items[itemID] = nil
+        did = true
+    end
+    if r and (r.queueMissing or 0) > 0 then
+        S.dropped[itemID] = (S.dropped[itemID] or 0) + r.queueMissing
+        did = true
+    end
+    if not did then return false end
+    if S.current == itemID then S.current = nil end
+    S.skip[itemID] = nil
     changed()
     return true
 end
@@ -349,6 +389,30 @@ function Shopping.Clear()
     local s = shop()
     if not s or not Data.CanWrite() then return false end
     wipe(s.items)
+    changed()
+    return true
+end
+
+-- Empties the whole list: everything added by hand, and the queue's part
+-- as Remove does (the queue keeps its recipes). Returns true when it changed.
+function Shopping.ClearAll()
+    if not Data.db then return false end
+    Shopping.GetList()
+    local did = false
+    local s = shop()
+    if s and Data.CanWrite() and next(s.items) ~= nil then
+        wipe(s.items)
+        did = true
+    end
+    for _, r in ipairs(S.list) do
+        if (r.queueMissing or 0) > 0 then
+            S.dropped[r.itemID] = (S.dropped[r.itemID] or 0) + r.queueMissing
+            did = true
+        end
+    end
+    if not did then return false end
+    S.current = nil
+    S.skip = {}
     changed()
     return true
 end
@@ -377,6 +441,16 @@ function Shopping.AddMissing(charKey, recipeID, n)
     local info = Cost.Recipe(charKey, recipeID, n)
     local s = shop()
     if type(info) ~= "table" or type(info.reagents) ~= "table" or not s then return 0 end
+    -- Asked for again: this recipe's reagents taken off the list come back.
+    local undropped = false
+    for _, g in ipairs(info.reagents) do
+        local id = tonumber(g.itemID)
+        if id and S.dropped[id] then
+            S.dropped[id] = nil
+            undropped = true
+        end
+    end
+    if undropped then S.dirty = true end
     Shopping.GetList()   -- builds S.queue / S.own, to merge with
     local own = S.own[tostring(charKey) .. "#" .. tostring(recipeID)] or {}
     local added = 0
@@ -413,7 +487,7 @@ function Shopping.AddMissing(charKey, recipeID, n)
             end
         end
     end
-    if added > 0 then changed() end
+    if added > 0 or undropped then changed() end
     return added
 end
 
@@ -655,6 +729,46 @@ function Shopping.ShopAtAH()
 end
 
 ---------------------------------------------------------------------------
+-- Remove and "Clear list" buttons (the Browse panel and the popover)
+---------------------------------------------------------------------------
+
+local CLEAR_ASK_OVER = 3          -- more rows than this: "Clear list" asks for a second press
+local CLEAR_ARM_TIME = 4          -- seconds the second press is waited for
+
+local REMOVE_TIP = "Remove from the shopping list"
+local REMOVE_BODY = "It stays off until the queue needs more of it, or you add it again. The queue keeps its recipes."
+
+-- A press on "Clear list": with more than a few rows the first press only
+-- asks ("Press again to clear N"); the second, within a few seconds, clears.
+local function clearPress(b)
+    local _, n = Shopping.Total()
+    if n == 0 then return end
+    local armed = b.esClearArmed and (GetTime() - b.esClearArmed) <= CLEAR_ARM_TIME
+    if n > CLEAR_ASK_OVER and not armed then
+        b.esClearArmed = GetTime()
+        b:SetLabel("Press again to clear " .. n)
+        local token = b.esClearArmed
+        ns.After(CLEAR_ARM_TIME, function()
+            if b.esClearArmed == token then
+                b.esClearArmed = nil
+                b:SetLabel("Clear list")
+            end
+        end, "shopping clear disarm")
+        return
+    end
+    b.esClearArmed = nil
+    b:SetLabel("Clear list")
+    Shopping.ClearAll()
+end
+
+local function makeClearButton(parent, height)
+    local b = UI.Button(parent, "Clear list", function(self) clearPress(self) end,
+        { kind = "ghost", height = height, tooltip = "Clear list",
+          tooltipBody = "Takes everything off the shopping list. The queue keeps its recipes; adding an item again brings it back. A long list asks for a second press." })
+    return b
+end
+
+---------------------------------------------------------------------------
 -- The Browse panel
 ---------------------------------------------------------------------------
 
@@ -664,6 +778,7 @@ local COLUMNS = {
     { key = "have", label = "You have", width = 64, justify = "RIGHT" },
     { key = "lowest", label = "Lowest", width = 84, minWidth = 72, justify = "RIGHT" },
     { key = "cost", label = "Cost", width = 84, minWidth = 72, justify = "RIGHT" },
+    { key = "remove", label = "", width = 20 },
 }
 local COLUMN_OPTS = { padLeft = 10, padRight = 8, gap = 8 }
 local ROW_HEIGHT = 34
@@ -733,12 +848,10 @@ function Shopping.BuildPanel(parent)
     local rule = UI.Divider(footer, false, "line")
     rule:SetPoint("TOPLEFT")
     rule:SetPoint("TOPRIGHT")
-    P.clear = UI.Button(footer, "Clear what I added", function() Shopping.Clear() end,
-        { kind = "ghost", height = 22, tooltip = "Clear what I added",
-          tooltipBody = "Removes the items you added by hand. What the craft queue needs stays." })
+    P.clear = makeClearButton(footer, 22)
     P.clear:SetPoint("RIGHT", footer, "RIGHT", -6, 0)
     P.foot = UI.Text(footer, "small", "textDim", {
-        text = "Bought items drop off the list. Right-click an item you added to remove it." })
+        text = "Bought items drop off the list. Press \195\151 or right-click an item to remove it." })
     P.foot:SetPoint("LEFT", footer, "LEFT", 10, 0)
     P.foot:SetPoint("RIGHT", P.clear, "LEFT", -10, 0)
 
@@ -759,12 +872,17 @@ function Shopping.BuildPanel(parent)
             row.esNote = UI.Text(cell, "label", "textDim")
             row.esNote:SetPoint("BOTTOMLEFT", row.esIcon, "BOTTOMRIGHT", 8, -1)
             row.esNote:SetPoint("RIGHT", cell, "RIGHT", 0, 0)
+            row.esRemove = UI.IconButton(row, "close", REMOVE_TIP, function(self)
+                local item = self.esItemID
+                if item then Shopping.Remove(item) end
+            end, { glyph = true, size = 20, iconSize = 12, desc = REMOVE_BODY })
             row.esCells = {
                 name = cell,
                 need = UI.Text(row, "number", "text"),
                 have = UI.Text(row, "number", "textDim"),
                 lowest = UI.Money(row, "number", "text2"),
                 cost = UI.Money(row, "number", "text"),
+                remove = row.esRemove,
             }
             UI.PlaceColumns(row, COLUMNS, row.esCells, COLUMN_OPTS)
         end,
@@ -778,10 +896,11 @@ function Shopping.BuildPanel(parent)
             local low = call(ns.Prices, "GetLowest", r.itemID) -- first value only
             row.esCells.lowest:SetMoney(low)
             row.esCells.cost:SetMoney(r.cost)
+            row.esRemove.esItemID = r.itemID
         end,
         onClick = function(r, _, mouseButton)
             if mouseButton == "RightButton" then
-                if r.manual then Shopping.Remove(r.itemID) end
+                Shopping.Remove(r.itemID)
                 return
             end
             -- Buy next carries on from the item you picked.
@@ -793,10 +912,8 @@ function Shopping.BuildPanel(parent)
         onEnter = function(r, row)
             GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
             GameTooltip:SetItemByID(r.itemID)
-            if r.manual then
-                local cr, cg, cb = Theme.Color("textDim")
-                GameTooltip:AddLine("Right-click to remove what you added.", cr, cg, cb)
-            end
+            local cr, cg, cb = Theme.Color("textDim")
+            GameTooltip:AddLine("Right-click to remove it from the list.", cr, cg, cb)
             GameTooltip:Show()
         end,
         onLeave = function(_, row)
@@ -849,8 +966,11 @@ refreshPanel = function()
     P.buy:SetLabel(kind == "none" and "Next item" or "Buy next")
     P.buy:SetEnabled(open and r ~= nil and kind ~= nil and kind ~= "closed" and kind ~= "busy" and kind ~= "lookup")
 
-    local s = shop()
-    P.clear:SetShown(s ~= nil and next(s.items) ~= nil)
+    P.clear:SetShown(n > 0)
+    if n == 0 and P.clear.esClearArmed then
+        P.clear.esClearArmed = nil
+        P.clear:SetLabel("Clear list")
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -874,7 +994,8 @@ local function buildPopover()
         { glyph = true, size = 22, iconSize = 10 })
     f.esClose:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -8)
 
-    -- Column labels: Reagent | To buy | You have | Cost (70 / 70 / 84, gap 10).
+    -- Column labels: Reagent | To buy | You have | Cost (70 / 70 / 84, gap 10),
+    -- then each row's remove button (POP_X wide).
     local function colRight(parent, fs, rightOffset, width)
         fs:SetPoint("RIGHT", parent, "RIGHT", -rightOffset, 0)
         fs:SetWidth(width)
@@ -886,9 +1007,9 @@ local function buildPopover()
     head:SetPoint("TOPRIGHT", f, "TOPRIGHT", -14, -42)
     local l1 = UI.Label(head, "Reagent")
     l1:SetPoint("LEFT")
-    colRight(head, UI.Label(head, "Cost"), 0, 84)
-    colRight(head, UI.Label(head, "You have"), 94, 70)
-    colRight(head, UI.Label(head, "To buy"), 174, 70)
+    colRight(head, UI.Label(head, "Cost"), POP_X, 84)
+    colRight(head, UI.Label(head, "You have"), POP_X + 94, 70)
+    colRight(head, UI.Label(head, "To buy"), POP_X + 174, 70)
     f.esHead = head
 
     f.esRows = {}
@@ -902,12 +1023,17 @@ local function buildPopover()
         line:SetPoint("TOPRIGHT")
         r.esDot = UI.Dot(r, 7, "textDim")
         r.esDot:SetPoint("LEFT", r, "LEFT", 0, 0)
+        r.esRemove = UI.IconButton(r, "close", REMOVE_TIP, function(self)
+            local item = self.esItemID
+            if item then Shopping.Remove(item) end
+        end, { glyph = true, size = 18, iconSize = 12, desc = REMOVE_BODY })
+        r.esRemove:SetPoint("RIGHT", r, "RIGHT", 0, 0)
         r.esCost = UI.Money(r, "number", "text")
-        colRight(r, r.esCost, 0, 84)
+        colRight(r, r.esCost, POP_X, 84)
         r.esHave = UI.Text(r, "number", "textDim")
-        colRight(r, r.esHave, 94, 70)
+        colRight(r, r.esHave, POP_X + 94, 70)
         r.esNeed = UI.Text(r, "number", "text")
-        colRight(r, r.esNeed, 174, 70)
+        colRight(r, r.esNeed, POP_X + 174, 70)
         r.esName = UI.Text(r, "body", "text")
         r.esName:SetPoint("LEFT", r.esDot, "RIGHT", 7, 0)
         r.esName:SetPoint("RIGHT", r.esNeed, "LEFT", -10, 0)
@@ -961,7 +1087,11 @@ local function buildPopover()
     f.esHint:Hide()
     f.esCompactNote = UI.Text(f.esFoot, "small", "textDim",
         { text = "Shows on the auction house when you next visit" })
-    f.esCompactNote:SetPoint("BOTTOMRIGHT", f.esFoot, "BOTTOMRIGHT", 0, 9)
+    f.esCompactNote:SetWordWrap(false)
+    f.esCompactNote:SetJustifyH("RIGHT")
+    -- "Clear list": left of Copy list, or at the right edge in the
+    -- profession window (no other buttons there); placed in RefreshPopover.
+    f.esClear = makeClearButton(f.esFoot, 28)
 
     ns.AddUndo("hide shopping popover", function() f:Hide() end)
     return f
@@ -988,6 +1118,7 @@ function Shopping.RefreshPopover()
             row.esNeed:SetText(count(r.need))
             row.esHave:SetText(count(r.have))
             row.esCost:SetMoney(r.cost)
+            row.esRemove.esItemID = r.itemID
             row:Show()
         else
             row:Hide()
@@ -1024,6 +1155,28 @@ function Shopping.RefreshPopover()
     f.esCompactNote:SetShown(compact and true or false)
     f.esShop:SetEnabled(#list > 0)
     f.esCopyBtn:SetEnabled(#list > 0)
+    -- Clear list, and the compact note beside it.
+    local clear = f.esClear
+    local showClear = #list > 0 and not copying
+    clear:ClearAllPoints()
+    clear:SetShown(showClear)
+    f.esCompactNote:ClearAllPoints()
+    if compact then
+        clear:SetPoint("BOTTOMRIGHT", f.esFoot, "BOTTOMRIGHT", 0, 0)
+        if showClear then
+            f.esCompactNote:SetPoint("BOTTOMRIGHT", clear, "BOTTOMLEFT", -10, 9)
+        else
+            f.esCompactNote:SetPoint("BOTTOMRIGHT", f.esFoot, "BOTTOMRIGHT", 0, 9)
+        end
+        -- Never over the total: the note is cut short instead.
+        f.esCompactNote:SetPoint("BOTTOMLEFT", f.esTotal, "BOTTOMRIGHT", 10, 2)
+    else
+        clear:SetPoint("RIGHT", f.esCopyBtn, "LEFT", -8, 0)
+    end
+    if #list == 0 and clear.esClearArmed then
+        clear.esClearArmed = nil
+        clear:SetLabel("Clear list")
+    end
     f:SetHeight(y + bodyH + 8 + 38 + 10)
 end
 
@@ -1177,6 +1330,9 @@ ns.Probe.Register("shopping", function(add)
     for _ in pairs(S.pending) do pend = pend + 1 end
     add("bought, waiting to arrive: %d; skipped this visit: %d; current: %s", pend,
         (function() local k = 0 for _ in pairs(S.skip) do k = k + 1 end return k end)(), tostring(S.current))
+    local dropped = 0
+    for _ in pairs(S.dropped) do dropped = dropped + 1 end
+    add("taken off the list this session (queue part hidden): %d", dropped)
     if S.search then
         add("search run: %d of %d answered", S.search.done, S.search.total)
     end

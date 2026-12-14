@@ -65,6 +65,9 @@ local DEFAULTS = {
     setup = { done = false },   -- market = nil until Welcome picks it
     settings = {
         owners = { ah = "coffers", prof = "coffers" },   -- "coffers" | "daylight" | "blizzard"
+        -- owners.ahChosen / owners.profChosen: true once the player picked that
+        -- owner themselves (Settings, Welcome's visible choice, the swap icon).
+        -- Not in DEFAULTS: fixOwners (below) reads nil as "never recorded".
         tooltip = { usual = true, lowest = true, perDay = true, usedIn = true, own = true, age = true },
         alerts = { undercut = true },
         ahCutPct = 5,
@@ -149,6 +152,24 @@ local function migrate(t)
     end
 end
 
+-- One-time owner repair (0.2.4). Up to 0.2.3 nothing recorded whether the
+-- player chose the profession window's owner, and one click on a swap icon
+-- saved "blizzard" for good. A saved table that has never recorded a choice
+-- (profChosen == nil) gets EmberSoul Coffers back once; profChosen is then
+-- set false, so this never runs again and later picks are kept. "daylight"
+-- can only come from a visible pick, so it stays. The AH owner has no
+-- one-click switch (only Settings and Welcome write it), so it is left alone.
+local function fixOwners(t)
+    local s = type(t.settings) == "table" and t.settings or nil
+    local o = s and type(s.owners) == "table" and s.owners or nil
+    if not o or o.profChosen ~= nil then return end
+    if o.prof == "blizzard" then
+        o.prof = "coffers"
+        Data.ownerReset = true   -- session only: one chat line once the player is in
+    end
+    o.profChosen = false
+end
+
 ---------------------------------------------------------------------------
 -- Load
 ---------------------------------------------------------------------------
@@ -170,6 +191,7 @@ local function init()
         migrate(db)
     end
     Data.Fill(db, DEFAULTS)
+    if not Data.readOnly then fixOwners(db) end   -- after Fill: a fresh table gets profChosen = false too
     for name, look in pairs(db.looks) do
         if type(look) == "table" then
             Data.Fill(look, LOOK_DEFAULTS)
@@ -520,6 +542,12 @@ ns.On("PLAYER_LOGIN", function()
     ns.Fire("PlayerReady", me)
     -- Prune a little after login, when nothing else is busy.
     ns.After(20, function() Data.PruneMarket() end, "Prune start")
+    if Data.ownerReset then
+        Data.ownerReset = nil
+        ns.After(6, function()
+            ns.Print("professions open in the EmberSoul Coffers window again. Prefer the game's window? Pick it in Settings, or with the swap icon.")
+        end, "owner reset notice")
+    end
 end, "Data login")
 
 ---------------------------------------------------------------------------

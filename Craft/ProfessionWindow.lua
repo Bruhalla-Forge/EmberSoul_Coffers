@@ -6,7 +6,8 @@
 --   * Header: emblem, profession tabs (a click shows that profession's saved
 --     recipes; its detail card offers "Open <Prof>"), a status pill, "Full
 --     window" (the main window's Recipes page), the swap icon ("Use the
---     game's own profession window") and Close (also closes the profession).
+--     game's own profession window", asked once more in a small menu) and
+--     Close (also closes the profession).
 --   * Body: the Recipes page's shared list + detail (Pages.BuildRecipeView in
 --     Craft/RecipesPage.lua, loaded before this file).
 --   * Footer: the queue bar from Craft/Queue.lua (Queue.BuildBar) is the footer.
@@ -334,9 +335,21 @@ local function build()
         call(Takeover(), "Close")
     end, { glyph = true, size = 30 })
     close:SetPoint("RIGHT", head, "RIGHT", -8, 0)
-    local swap = UI.IconButton(head, "swap", "Use the game's own profession window", function()
-        call(Takeover(), "UseGameWindow")
-    end, { glyph = true, size = 30, desc = "Switch back in Settings." })
+    -- Asks first (a small menu), so a stray click never swaps windows.
+    local swap
+    swap = UI.IconButton(head, "swap", "Use the game's own profession window", function()
+        if UI.IsPopoverOpenFor(swap) then
+            UI.ClosePopover()
+            return
+        end
+        UI.OpenPopover(swap, {
+            { value = "game", label = "Use the game's profession window",
+              tooltip = "From now on. Switch back with the Coffers button on its title bar, or in Settings." },
+            { value = "stay", label = "Keep this window" },
+        }, function(value)
+            if value == "game" then call(Takeover(), "UseGameWindow") end
+        end, { width = 240 })
+    end, { glyph = true, size = 30, desc = "Asks first. Switch back with the Coffers button on the game's window, or in Settings." })
     swap:SetPoint("RIGHT", close, "LEFT", -2, 0)
     local full = UI.Button(head, "Full window", function()
         call(Takeover(), "FullWindow")
