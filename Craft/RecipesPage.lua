@@ -782,11 +782,9 @@ local function layoutMakeBox(v, maxMiss)
     local missShown = 0
     if st.short then
         v.missHead:ClearAllPoints()
-        v.buyBtn:ClearAllPoints()
-        v.buyBtn:SetPoint("RIGHT", box, "TOPRIGHT", -12, -(y + 12))
-        v.missHead:SetPoint("LEFT", box, "TOPLEFT", 12, -(y + 12))
-        v.missHead:SetPoint("RIGHT", v.buyBtn, "LEFT", -8, 0)
-        y = y + 24 + 4
+        v.missHead:SetPoint("LEFT", box, "TOPLEFT", 12, -(y + 9))
+        v.missHead:SetPoint("RIGHT", box, "TOPRIGHT", -12, -(y + 9))
+        y = y + 18 + 4
         missShown = min(#st.miss, maxMiss)
         for i, mr in ipairs(v.missRows) do
             if i <= missShown then
@@ -809,7 +807,24 @@ local function layoutMakeBox(v, maxMiss)
         else
             v.missMore:Hide()
         end
-        y = y + 6
+        -- One row of two equal small buttons. Short labels when the full
+        -- ones don't fit (narrow window, large font); tooltips keep the full text.
+        y = y + 4
+        -- The box spans the detail body less PAD each side (layoutDetail);
+        -- read from the body so the first layout, before the box is anchored, measures right.
+        local boxW = (v.body:GetWidth() or 0) - 2 * PAD
+        local half = floor((max(60, boxW - 24) - 6) / 2)
+        v.shopBtn:SetLabel("Add to shopping list")
+        if v.shopBtn.esText:GetUnboundedStringWidth() + 16 > half then
+            v.shopBtn:SetLabel("Add to list")
+        end
+        v.shopBtn:ClearAllPoints()
+        v.shopBtn:SetPoint("TOPLEFT", box, "TOPLEFT", 12, -y)
+        v.shopBtn:SetWidth(half)
+        v.buyBtn:ClearAllPoints()
+        v.buyBtn:SetPoint("TOPLEFT", v.shopBtn, "TOPRIGHT", 6, 0)
+        v.buyBtn:SetPoint("TOPRIGHT", box, "TOPRIGHT", -12, -y)
+        y = y + 24 + 6
     else
         for _, mr in ipairs(v.missRows) do mr:Hide() end
         v.missMore:Hide()
@@ -819,6 +834,7 @@ local function layoutMakeBox(v, maxMiss)
         y = y + floor((v.enough:GetStringHeight() or 14) + 0.5) + 8
     end
     v.missHead:SetShown(st.short and true or false)
+    v.shopBtn:SetShown(st.short and true or false)
     v.buyBtn:SetShown(st.short and true or false)
     v.enough:SetShown(not st.short)
 
@@ -1144,6 +1160,7 @@ local function refreshDetail(v)
                 mr.esCost:SetMoney(num(m.cost))
             end
         end
+        v.shopBtn:SetEnabled(Shopping() ~= nil)
         v.buyBtn:SetEnabled(Shopping() ~= nil)
     else
         if onCd then
@@ -1299,6 +1316,21 @@ local function buildDetailCard(v, parent)
         Pages.Toast(v.root, "Queued " .. st.n .. TIMES .. st.name)
     end, { tooltip = "Add to queue", tooltipBody = "Craft it later with Craft next, one press each." })
     v.missHead = UI.Text(box, "small", "warn")
+    v.shopBtn = UI.Button(box, "Add to shopping list", function()
+        -- The missing reagents for the Make count go on the list (merged),
+        -- without opening it.
+        local st, sh = v.st, Shopping()
+        if not (st and sh and type(sh.AddMissing) == "function") then return end
+        local added = tonumber(sh.AddMissing(st.char, st.id, st.n)) or 0
+        if added == 0 and not (type(Data.CanWrite) == "function" and Data.CanWrite()) then
+            Pages.Toast(v.root, "Can't change the shopping list right now")
+        elseif added > 0 then
+            Pages.Toast(v.root, "Added " .. added .. (added == 1 and " reagent" or " reagents") .. " to your shopping list")
+        else
+            Pages.Toast(v.root, "Already on your shopping list")
+        end
+    end, { width = 120, height = 24, role = "small", tooltip = "Add to shopping list",
+           tooltipBody = "Puts this recipe's missing reagents on your shopping list, to buy later at the auction house." })
     v.buyBtn = UI.Button(box, "Buy missing", function()
         -- The missing reagents for the Make count go on the list (merged,
         -- the same numbers as this box), then the list opens.
@@ -1309,7 +1341,7 @@ local function buildDetailCard(v, parent)
         else
             call(sh, "ShopAtAH")
         end
-    end, { height = 24, role = "small", tooltip = "Buy missing",
+    end, { width = 120, height = 24, role = "small", tooltip = "Buy missing",
            tooltipBody = "Puts this recipe's missing reagents on your shopping list and opens it on the auction house. Each buy is one press." })
     v.missRows = {}
     for i = 1, MAX_MISS do
@@ -1921,6 +1953,14 @@ ns.Listen("SettingsChanged", function(path)
 end, "recipes settings")
 ns.Listen("CraftQueueChanged", function() ns.After(0, sizeQueue, "craft queue size") end, "recipes queue")
 ns.Listen("ThemeChanged", function() ns.After(0, sizeQueue, "craft queue size") end, "recipes queue theme")
+-- Fonts follow the look: re-measure the detail (button labels, wrapped text) after a repaint.
+ns.Listen("ThemeChanged", function()
+    ns.After(0, function()
+        for _, vv in ipairs(views) do
+            if vv.st then layoutDetail(vv) end
+        end
+    end, "recipe detail theme")
+end, "recipe detail theme")
 ns.Listen("CraftStarted", refreshDetails, "recipes craft started")
 ns.Listen("CraftProgress", refreshDetails, "recipes craft progress")
 ns.Listen("CraftStopped", function(recipeID, done)
