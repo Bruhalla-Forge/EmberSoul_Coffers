@@ -1846,7 +1846,7 @@ local function buildMarket(c)
             row.esLeft = UI.Text(row, "small", "textDim")
             row.esTag = CreateFrame("Frame", nil, row)
             row.esTag:SetHeight(18)
-            row.esTagPill = UI.Pill(row.esTag, "", "neutral")
+            row.esTagPill = UI.Pill(row.esTag, "", "neutral", "sunk")
             row.esTagPill:SetPoint("LEFT", row.esTag, "LEFT", 0, 0)
             UI.PlaceColumns(row, MK_COLS, { price = row.esPrice, qty = row.esQty, left = row.esLeft,
                                             tag = row.esTag }, MK_OPTS)
@@ -2305,6 +2305,13 @@ ns.Probe.Register("sell", function(add)
     local key = GetBindingKey("CLICK EmberSoulCoffersPostNextButton:LeftButton")
     add("Post next key button: %s, bound key: %s (T10)", tostring(kb ~= nil), tostring(key))
     add("AH open: %s", tostring(ahOpen()))
+    if V and V.postNext then
+        -- 0.2.1 showed Post next dim with 23 queued: enabled state vs look.
+        add("Post next: enabled %s, alpha %.2f, label '%s', armed %s, warning %s",
+            tostring(V.postNext:IsEnabled()), V.postNext:GetAlpha() or -1,
+            tostring(V.postNext.esText and V.postNext.esText:GetText()),
+            tostring(armedNow(selectedEntry())), tostring(S.warning ~= nil))
+    end
     local e0 = selectedEntry()
     if e0 then
         local m = S.market[e0.itemID]

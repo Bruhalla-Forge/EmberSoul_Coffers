@@ -48,7 +48,7 @@ Made for **WoW: Forever**.
 - **Repost next expired** puts expired items back up at your last price.
 
 ### Recipes for all your characters
-- Your professions are read automatically a few seconds after you log in, so your recipes are there without opening a profession first. You can turn this off in Settings.
+- When you click into Crafting, Coffers reads a new or out-of-date profession out of sight for a moment and tells you when it is done, so your recipes are there without opening the profession first. One profession per click, or press Read my professions. You can turn this off in Settings.
 - Each character's recipes and skill levels are saved, so you can look up an alt's recipes from anywhere. Log in to an alt once to save its recipes.
 - Profession tabs with skill bars, categories, search, and Can make, Skill-ups, Profitable and Favourites filters. Difficulty colours match the game's, and cooldowns count down.
 - Every recipe shows its reagents (what you have and need), the cost, what it sells for after the Auction House cut, and the profit.

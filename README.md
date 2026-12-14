@@ -18,7 +18,7 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 ### One window
 - A movable window with a left navigation, a status bar, your gold, and the current market. It remembers its position and last page, closes with Escape, and fades in and out (motion can be turned down or off).
 - Open it with `/coffers`, the AddOns menu on the minimap, or a key binding.
-- **Settings** has its own page in the window (the gear in the title bar, right-click on the AddOns-menu entry, or `/coffers settings`): who runs the Auction House and profession windows, reading your professions at login, tooltip lines, alerts, colour scheme, fonts, window scale, motion and corners (Sharp, Soft or Round). Changes apply as you make them. The game's Options > AddOns list keeps a short entry with an **Open settings** button.
+- **Settings** has its own page in the window (the gear in the title bar, right-click on the AddOns-menu entry, or `/coffers settings`): who runs the Auction House and profession windows, reading unread professions when you open Crafting, tooltip lines, alerts, colour scheme, fonts, window scale, motion and corners (Sharp, Soft or Round). Changes apply as you make them. The game's Options > AddOns list keeps a short entry with an **Open settings** button.
 
 ### Prices
 - Prices are captured from every search, browse and full scan, whichever window you use.
@@ -56,7 +56,7 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 - **Repost next expired** puts expired items from your bags back up at your last price, one per press.
 
 ### Professions: Recipes
-- A few seconds after you log in, Coffers reads this character's professions out of sight, so the recipe pages fill without you opening a profession. It waits until you are out of combat with no other window open, and only reads what is new. Turn it off in Settings, or press **Read my professions** on an empty page.
+- When you click into Crafting and one of this character's professions is new or out of date, Coffers reads it out of sight for a moment, so the recipe pages fill without you opening the profession, and says so on the page and in chat. One profession per click: press **Read my professions** for the next one. Out of combat with no other window open (not while the Auction House is open, since opening a profession would close it). Turn it off in Settings.
 - Every character's recipes and skill levels are saved, so you can browse an alt's recipes from any character (read-only). Log in to an alt once to save its recipes.
 - A Recipes page with profession tabs and skill bars, categories, search, and Can make / Skill-ups / Profitable / Favourites filters. Difficulty colours match the game's, and cooldowns count down.
 - The detail pane shows each reagent (what you have and need), the reagent cost, what it sells for after the Auction House cut, and the profit per craft.
@@ -251,7 +251,7 @@ end
 | `AH/Sell.lua` | The Sell page and Post next |
 | `AH/MyAuctions.lua` | My auctions: undercuts, cancel and repost |
 | `Craft/Recipes.lua` | Recipe cache (skill bars and recipes per character), vendor prices, crafting cost and profit, crafted output to cost of goods, the "Used in" tooltip line |
-| `Craft/Takeover.lua` | Who runs the profession window, parking the game's window, the "Open <profession>" buttons and reading your professions at login |
+| `Craft/Takeover.lua` | Who runs the profession window, parking the game's window, the "Open <profession>" buttons and reading your professions when you click into Crafting |
 | `Craft/Queue.lua` | The craft queue, Create / Create all, Craft next (button and key), enchant targets and run tracking |
 | `Craft/WhatToMake.lua` | The What to make page and the Crafter card |
 | `Craft/RecipesPage.lua` | The Recipes page, the Crafting nav group and the Recipes of card |

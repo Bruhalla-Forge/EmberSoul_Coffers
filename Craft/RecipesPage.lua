@@ -507,27 +507,34 @@ local function builtItems(v, char, skill)
     return {}, 0, nil, nil, true
 end
 
--- "Read my professions" (Takeover's quiet read) from the empty list.
+-- The profession the read button may read again once all are read: the
+-- one on show, if it is this character's.
+local function readPrefer()
+    local char = viewChar()
+    if isMe(char) then return viewProf() end
+    return nil
+end
+
+-- "Read my professions" (Takeover's quiet read, one profession per press)
+-- from the empty list. The open runs inside this click.
 local function readClick(v)
     if inCombat() then
         Pages.Toast(v.root, "After combat")
         return
     end
-    local ok, msg = call(Takeover(), "ReadProfessions", "click")
+    local ok, msg = call(Takeover(), "ReadProfessions", "button", readPrefer())
     if type(msg) == "string" and msg ~= "" then Pages.Toast(v.root, msg) end
     Pages.RefreshView(v)
 end
 
 -- The Auction House is open: opening a profession would close it, so a
--- read waits until it closes (Takeover's "panel" wait) and the buttons say so.
+-- read can't run until it closes, and the buttons say so.
 local function ahOpen() return call(Takeover(), "NeedsConfirm") and true or false end
 
 local function readTipBody()
-    if ahOpen() then
-        return "Opening a profession closes the auction house, so this waits until you close it. "
-            .. "Then it opens each of your crafting professions out of sight for a moment and saves its recipes."
-    end
-    return "Opens each of your crafting professions out of sight for a moment and saves its recipes."
+    local body = call(Takeover(), "ReadTipText", readPrefer())
+    if type(body) == "string" then return body end
+    return "Opens one of your crafting professions out of sight for a moment and saves its recipes."
 end
 
 -- The empty list's button, made on first need, under the empty text.
@@ -551,14 +558,17 @@ local function noRecipesState(char, skill)
     if type(p) == "table" and p.craftUI == false then
         return "No recipes", profName(char, skill) .. " is a gathering profession, so it has no recipes.", false
     end
+    if call(Takeover(), "HasCraftingProfession") == false then
+        return "No crafting professions", "This character has no crafting profession yet.", false
+    end
     local status = call(Takeover(), "ReadStatusText")
     if type(status) == "string" then return "No saved recipes", status, true, true end
     if ahOpen() then
         return "No saved recipes",
-            "Opening a profession closes the auction house, so Coffers reads your professions once you close it.", true
+            "Opening a profession closes the auction house. Close it, then press Read my professions.", true
     end
     return "No saved recipes",
-        "Coffers reads your professions a few seconds after you log in. Read them now to see your recipes here.", true
+        "Coffers reads one profession out of sight each time you open Crafting. Press Read my professions to read it now.", true
 end
 
 local function refreshList(v)
@@ -576,9 +586,23 @@ local function refreshList(v)
     end
     if showRead or v.readBtn then
         local b = readButton(v)
-        b:SetLabel(ahOpen() and "Read when the auction house closes" or "Read my professions")
+        local label, enabled, wish = call(Takeover(), "ReadButtonInfo", readPrefer())
+        b:SetLabel(type(label) == "string" and label or "Read my professions")
         b:SetShown(showRead and #items == 0)
-        b:SetEnabled(not busy and not inCombat())
+        local en = not busy and not inCombat() and enabled ~= false
+        b:SetEnabled(en)
+        -- Once the game blocks the direct open: a secure "Read <profession>"
+        -- overlay (out of combat only; Takeover keeps the wish through combat).
+        if not inCombat() then
+            local want = (showRead and #items == 0 and en) and wish or nil
+            if want then
+                call(Takeover(), "AttachRead", b, want)
+            elseif b.esReadWish then
+                call(Takeover(), "DetachOpen", b)
+                b:SetEnabled(en)   -- DetachOpen may restore a pre-combat state
+            end
+            b.esReadWish = want
+        end
     end
     local key = selKey(char, skill)
     local sel = SEL[key]
@@ -1789,7 +1813,11 @@ local craftPageShown = nil
 local function updateChrome()
     local char, skill = viewChar(), viewProf()
     local note, kind
-    if skill then
+    local rs = call(Takeover(), "ReadState")
+    if type(rs) == "table" and rs.active then
+        -- A quiet read is running: say so in the Crafting header.
+        note, kind = "Reading " .. tostring(rs.name or "?") .. ELLIPSIS, "accent"
+    elseif skill then
         if isLive(char, skill) then
             note, kind = profName(char, skill) .. " window open", "good"
         else
@@ -1863,8 +1891,20 @@ ns.Listen("RecipesUpdated", everything, "recipes updated")
 ns.Listen("ProfessionOpened", everything, "recipes prof opened")
 ns.Listen("ProfessionClosed", everything, "recipes prof closed")
 ns.Listen("CraftCostsChanged", Pages.RefreshViews, "recipes costs")
--- The quiet read's progress shows in the empty list.
-ns.Listen("ProfessionReadChanged", Pages.RefreshViews, "recipes read progress")
+-- The quiet read's progress shows in the empty list, the Crafting header
+-- and, as a read starts, a toast on the Recipes page.
+local readToasted = 0
+ns.Listen("ProfessionReadChanged", function(rs)
+    Pages.RefreshViews()
+    updateChrome()
+    if type(rs) == "table" and rs.active and rs.serial and rs.serial ~= readToasted then
+        readToasted = rs.serial
+        local text = call(Takeover(), "ReadStatusText")
+        if type(text) == "string" and P.page and P.page.esVisible and P.view and P.view.root then
+            Pages.Toast(P.view.root, text)
+        end
+    end
+end, "recipes read progress")
 ns.Listen("PlayerReady", function() refreshSide() end, "recipes of ready")
 ns.Listen("SetupDone", function() refreshSide() end, "recipes of setup")
 ns.Listen("SettingsChanged", function(path)

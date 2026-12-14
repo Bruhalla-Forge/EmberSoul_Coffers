@@ -23,8 +23,9 @@
 -- The Craft next key button (EmberSoulCoffersCraftNextButton) is a hidden
 -- SecureActionButtonTemplate button with no attributes: our OnClick hook
 -- crafts, or, when the next item needs a profession that is not open, opens
--- it with ns.Craft.Takeover.Open (C_TradeSkillUI.OpenTradeSkill). Only if
--- that direct call failed this session (Takeover.DirectOpenBroken) do its
+-- it with ns.Craft.Takeover.Open (C_TradeSkillUI.OpenTradeSkill, inside the
+-- press only). Only if that direct call failed this session, or the game
+-- blocked it on this client build (Takeover.DirectOpenBroken), do its
 -- attributes cast the profession's spell instead (set out of combat through
 -- Takeover.SetSpellAttributes), and visible Craft next buttons get Takeover's
 -- secure "Open <profession>" overlay in the same case.
@@ -536,10 +537,11 @@ local function onActionRefused(event, addon, fn)
     if addon ~= ADDON then return end
     local how = (event == "ADDON_ACTION_FORBIDDEN") and "forbidden" or "blocked"
     probe.blocked = tostring(fn) .. " (" .. how .. ") at " .. date("%H:%M:%S")
-    if not isCraftFn(fn) then return end
+    -- During our call any refusal counts: Forever names the function
+    -- "UNKNOWN()". Afterwards only a named craft function ends a run.
     if craftCalling then
         craftBlocked = how .. ": " .. tostring(fn)
-    elseif run and run.done == 0 then
+    elseif run and run.done == 0 and isCraftFn(fn) then
         logEvent(how .. " " .. tostring(fn))
         endRun(how)
     end
@@ -727,6 +729,10 @@ end
 local function keySpell(state)
     if not (state and state.kind == "open") then return nil end
     if not call(TK(), "DirectOpenBroken") then return nil end
+    -- A quiet read is running: the press goes to Takeover.Open, which stops
+    -- the read and asks for another press (a spell now would join the read).
+    local rs = call(TK(), "ReadState")
+    if type(rs) == "table" and rs.active then return nil end
     if call(TK(), "NeedsConfirm") and not call(TK(), "IsArmed", KEY_CONFIRM, state.skillLineID) then return nil end
     return state.spellID
 end
@@ -1147,6 +1153,8 @@ end, "craft queue closed")
 ns.Listen("MarketChanged", function() cardsSoon() requestNext() end, "craft queue market")
 -- The direct open failed: the key's spell and the buttons' overlays take over.
 ns.Listen("ProfessionOpenFallback", function() refreshNext(true) end, "craft queue open fallback")
+-- The key's spell is off while a quiet read runs (keySpell).
+ns.Listen("ProfessionReadChanged", function() requestNext() end, "craft queue read changed")
 -- Two presses while the Auction House is open: the armed look, the key's
 -- spell (fallback) and the tooltip follow the confirm and the AH.
 local function confirmChanged()

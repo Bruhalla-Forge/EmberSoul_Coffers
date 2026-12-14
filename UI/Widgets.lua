@@ -338,6 +338,7 @@ applyPaint = function(s)
         }
         s.gradUsed = true
         for key, tex in pairs(fill) do
+            tex:SetAlpha(1)
             tex:SetShown(show[tex] and true or false)
             local sp = span[key]
             gradientPiece(tex, g, math.max(0, sp[1] / len), math.min(1, sp[2] / len))
@@ -350,7 +351,12 @@ applyPaint = function(s)
         s.gradUsed = nil
         for _, tex in pairs(fill) do
             if reset then pcall(tex.SetGradient, tex, "HORIZONTAL", reset, reset) end
-            tex:SetVertexColor(cr, cg, cb, ca)
+            -- Translucency through the texture's own alpha (vertex alpha 1).
+            -- 0.2.1 showed some translucent repaints drawn opaque in game;
+            -- the cause is unconfirmed and this may behave the same as vertex
+            -- alpha. Pills and the selected segment pre-mix opaque colours.
+            tex:SetVertexColor(cr, cg, cb, 1)
+            tex:SetAlpha(ca)
             tex:SetShown(show[tex] and true or false)
         end
     else
@@ -361,11 +367,11 @@ applyPaint = function(s)
         local cr, cg, cb, ca
         if borderOn then cr, cg, cb, ca = Theme.Color(s.border, s.borderAlpha) end
         for _, tex in pairs(s.lines) do
-            if borderOn then tex:SetVertexColor(cr, cg, cb, ca) end
+            if borderOn then tex:SetVertexColor(cr, cg, cb, 1); tex:SetAlpha(ca) end
             tex:SetShown(borderOn and show[tex] and true or false)
         end
         for _, tex in pairs(s.ring) do
-            if borderOn then tex:SetVertexColor(cr, cg, cb, ca) end
+            if borderOn then tex:SetVertexColor(cr, cg, cb, 1); tex:SetAlpha(ca) end
             tex:SetShown(borderOn and show[tex] and true or false)
         end
     end
@@ -743,14 +749,23 @@ end
 ---------------------------------------------------------------------------
 
 local function paintButton(b, t)
-    local hover = b.esHover and b:IsEnabled()
+    local enabled = b:IsEnabled()
+    local hover = b.esHover and enabled
     local kind = b.esKind
     -- The hover shine keeps the button's own shape.
     local bd = b.esBd
     if b.esShine.role ~= bd.role or b.esShine.corners ~= bd.corners then
         b.esShine:SetRole(bd.role, bd.corners)
     end
-    if kind == "primary" then
+    -- A disabled primary button: an opaque, ember-tinted dark fill with muted
+    -- light text, drawn at full alpha. (Fading the ember gradient left its
+    -- dark text on a dim orange, too close to read.)
+    local mutedPrimary = (kind == "primary") and not enabled
+    if mutedPrimary then
+        UI.PaintBackdrop(b, Theme.Mix(t.raised, t.action, 0.18), nil, Theme.Mix(t.raised, t.action, 0.45), nil)
+        b.esShine:Hide()
+        b.esTextColor = "textDim"
+    elseif kind == "primary" then
         UI.PaintBackdropGradient(b, "RIGHT", t.action, t.actionHi)
         b.esShine:SetShown(hover and true or false)
         b.esTextColor = "onAction"
@@ -771,7 +786,7 @@ local function paintButton(b, t)
     Theme.TextColor(b.esText, b.esTextColor)
     if b.esGlyph then b.esGlyph:SetGlyphColor(b.esTextColor) end
     if b.esIcon and not b.esIconKeepColor then b.esIcon:SetVertexColor(Theme.Color(b.esTextColor)) end
-    b:SetAlpha(b:IsEnabled() and 1 or 0.45)
+    b:SetAlpha((enabled or mutedPrimary) and 1 or 0.45)
     if b.esAutoWidth then b:SetWidth(b:esMeasure()) end
     if b.esLayout then b:esLayout() end
 end
@@ -801,6 +816,22 @@ local function hookButtonStates(b, paint)
     b:HookScript("OnLeave", G(function(self) self.esHover = false; paint(self, T()) end, "button leave"))
     b:HookScript("OnEnable", G(function(self) paint(self, T()) end, "button enable"))
     b:HookScript("OnDisable", G(function(self) paint(self, T()) end, "button disable"))
+    -- Repaint straight from the enable calls too, so the look never waits on
+    -- (or misses) the OnEnable / OnDisable scripts. Our own frame's methods.
+    local repaint = G(function(self) paint(self, T()) end, "button state")
+    local baseSetEnabled, baseEnable, baseDisable = b.SetEnabled, b.Enable, b.Disable
+    function b:SetEnabled(on)
+        baseSetEnabled(self, on)
+        repaint(self)
+    end
+    function b:Enable()
+        baseEnable(self)
+        repaint(self)
+    end
+    function b:Disable()
+        baseDisable(self)
+        repaint(self)
+    end
 end
 
 -- A text button. kind: "normal" (default), "primary" (the ember action
@@ -997,7 +1028,9 @@ function UI.Segmented(parent, items, onSelect, opts)
     local function paintSeg(b)
         local on = (b.esValue == f.esValue)
         if on then
-            UI.PaintBackdrop(b, "highlight", 0.14, "highlight", 0.55)
+            -- Opaque pre-mixed tints over the sunk track (see UI.Pill).
+            local t = T()
+            UI.PaintBackdrop(b, Theme.Mix(t.sunk, t.highlight, 0.14), nil, Theme.Mix(t.sunk, t.highlight, 0.55), nil)
         elseif b.esHover then
             UI.PaintBackdrop(b, "hover", nil, nil)
         else
@@ -1491,8 +1524,9 @@ end
 local PILL_COLOR = { good = "good", warn = "warn", bad = "bad", accent = "highlight" }
 
 -- A small status label. kind: "good" | "warn" | "bad" | "accent" | "neutral".
--- Methods: :SetPill(text, kind).
-function UI.Pill(parent, text, kind)
+-- Methods: :SetPill(text, kind). surface: the token the pill sits on (default
+-- "panel"); its tinted fill is pre-mixed over that colour.
+function UI.Pill(parent, text, kind, surface)
     local f = CreateFrame("Frame", nil, parent)
     f:SetHeight(18)
     UI.Backdrop(f, "pill")
@@ -1500,10 +1534,14 @@ function UI.Pill(parent, text, kind)
     f.esText:SetPoint("CENTER")
     f.esText:SetWordWrap(false)
     f.esKind = kind or "neutral"
+    f.esSurface = surface or "panel"
     local function paint(self)
         local c = PILL_COLOR[self.esKind]
         if c then
-            UI.PaintBackdrop(self, c, 0.13, nil)
+            -- A faint tint of the kind's colour, pre-mixed over the surface
+            -- into one opaque colour: a translucent fill repainted over an
+            -- earlier opaque one kept full alpha in game (0.2.1), hiding the text.
+            UI.PaintBackdrop(self, Theme.Mix(Theme.Resolve(self.esSurface), Theme.Resolve(c), 0.13), nil, nil)
         else
             UI.PaintBackdrop(self, "raised", nil, nil)
         end

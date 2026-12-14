@@ -256,12 +256,12 @@ local function buildProfOwnerCard(parent, c)
     r:SetHeight(c.profOwner:GetHeight())
     r.esH = c.profOwner:GetHeight()
     r.esNeed = function() return OWNER_NEED end
-    -- Read the recipes quietly after login (Craft/Takeover.lua).
+    -- Read an unread profession quietly when a click opens Crafting (Craft/Takeover.lua).
     local r2 = addRow(card, 22)
-    c.autoRead = UI.Check(r2, "Read my professions at login", function(_, checked)
+    c.autoRead = UI.Check(r2, "Read unread professions when I open Crafting", function(_, checked)
         Data.Set("craft.autoRead", checked and true or false)
-    end, { tooltip = "Read my professions at login",
-           tooltipBody = "A few seconds after you log in, out of combat and with no other window open, Coffers opens each profession out of sight for a moment to save its recipes. Only when there is something new to read." })
+    end, { tooltip = "Read unread professions when I open Crafting",
+           tooltipBody = "When you click into Crafting, out of combat and with no other window open, Coffers opens one profession whose recipes are new or out of date out of sight for a moment and saves them. One profession per click; Read my professions reads the next one." })
     c.autoRead:SetPoint("LEFT", r2, "LEFT", 0, 0)
     r2.esNeed = function() return c.autoRead:GetWidth() end
     return card
