@@ -81,8 +81,9 @@ end
 -- is still false in its handlers: we track the fight ourselves as well.
 local combatFlag = false
 local function inCombat() return combatFlag or (InCombatLockdown() and true or false) end
--- The Auction House is open: opening a profession would close it, so the
--- Open button asks twice and a read waits until it closes (Takeover).
+-- The Auction House is open and a profession can't open beside it on this
+-- screen: the Open button asks twice and a read waits until it closes
+-- (Takeover.NeedsConfirm).
 local function ahOpen() return call(Takeover(), "NeedsConfirm") and true or false end
 
 local function num(v)
@@ -902,7 +903,7 @@ local function noRecipesState(char)
     if type(status) == "string" then return "No saved recipes", status, true, true end
     if ahOpen() then
         return "No saved recipes",
-            "Opening a profession closes the auction house. Close it, then press Read my professions.", true
+            "On this screen a profession can't open next to the auction house. Close the auction house, then press Read my professions.", true
     end
     return "No saved recipes",
         "Coffers reads one profession out of sight each time you open Crafting. Press Read my professions to read it now.", true
@@ -1212,12 +1213,16 @@ local function layoutCrafter()
     crafter.esDrop:SetPoint("TOPLEFT", crafter, "TOPLEFT", 8, -y)
     crafter.esDrop:SetPoint("TOPRIGHT", crafter, "TOPRIGHT", -8, -y)
     y = y + crafter.esDrop:GetHeight() + 8
+    -- The note wraps: it is measured at the card's own width (the nav's,
+    -- less its insets, before the card has one), so the card grows to fit.
     crafter.esNote:ClearAllPoints()
     crafter.esNote:SetPoint("TOPLEFT", crafter, "TOPLEFT", 10, -y)
-    crafter.esNote:SetPoint("TOPRIGHT", crafter, "TOPRIGHT", -10, -y)
+    local w = crafter:GetWidth() or 0
+    if w <= 0 then w = ((crafter:GetParent() and crafter:GetParent():GetWidth()) or 0) - 16 end
     local nh = 30
-    if (crafter:GetWidth() or 0) > 0 then nh = floor((crafter.esNote:GetStringHeight() or 30) + 0.5) end
-    crafter:SetHeight(y + nh + 10)
+    if w > 20 then nh = UI.FitTextHeight(crafter.esNote, w - 20) end
+    local h = floor(y + nh + 10 + 0.5)
+    if math.abs((crafter:GetHeight() or 0) - h) >= 1 then crafter:SetHeight(h) end
 end
 
 local function refreshCrafter()
@@ -1262,6 +1267,7 @@ if Window.RegisterSidebar then
             text = "Counts reagents on all your characters and banks" })
         card:SetHeight(90)
         card:HookScript("OnSizeChanged", ns.Guard(layoutCrafter, "crafter size"))
+        card:HookScript("OnShow", ns.Guard(layoutCrafter, "crafter show"))
         crafter = card
         refreshCrafter()
         return card
@@ -1301,6 +1307,8 @@ ns.Listen("ProfessionReadChanged", function(rs)
     end
 end, "make read progress")
 ns.Listen("PlayerReady", function() refreshCrafter() end, "crafter ready")
+-- Fonts follow the look: re-measure the crafter note after a repaint.
+ns.Listen("ThemeChanged", function() layoutCrafter() end, "crafter theme")
 ns.Listen("SetupDone", function() refreshCrafter() end, "crafter setup")
 ns.Listen("SettingsChanged", function(path)
     if type(path) ~= "string" then return end

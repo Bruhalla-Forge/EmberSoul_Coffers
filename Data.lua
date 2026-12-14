@@ -35,6 +35,7 @@ Data.EXPIRE_DAYS = 180   -- items unseen this long are dropped (unless kept)
 -- Chunk 2 (professions) adds:
 --   settings.craft = { filters, make, compact, autoRead }  page filters, compact window spot, read on Crafting click
 --   client = { directOpenBlocked = buildNumber }   OpenTradeSkill blocked on this client build (Craft/Takeover.lua)
+--   client.readClosesAH = "build@width"  opening a profession closed the AH on this build and screen width (Craft/Takeover.lua)
 --   vendor = { [itemID] = copperEach }              merchant buy prices seen
 --   shopping = { items = { [itemID] = qty },        added by hand
 --                queue = { { recipeID, charKey, count }, ... } }   the craft queue (named fields)

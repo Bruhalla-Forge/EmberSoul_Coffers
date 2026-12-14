@@ -16,7 +16,8 @@
 --   * When the owner is Blizzard, a small scan bar sits under its window.
 --
 -- API (contract 8.4): ns.AH.IsOpen(), ns.AH.Owner(), ns.AH.IsParked(),
--- ns.AH.DaylightActive(). Signals: AHOpened(), AHClosed(), OwnerChanged("ah", owner).
+-- ns.AH.DaylightActive(). Signals: AHOpened(), AHClosed(), OwnerChanged("ah", owner),
+-- AHFrameHidden() (Blizzard's AuctionHouseFrame hid, whoever owns the visit).
 
 local ADDON, ns = ...
 local AH = ns.AH
@@ -112,6 +113,24 @@ local function applyParked()
     if f:GetScale() ~= PARK_SCALE then f:SetScale(PARK_SCALE) end
 end
 
+-- The panel manager keeps the AH's right edge (layout RIGHT_OFFSET) from
+-- its last layout, which ran before we parked (or unparked) the frame; a
+-- profession opening beside the AH is checked against it first
+-- (CanShowRightUIPanel). Lays the panels out again with Blizzard's own
+-- UpdateUIPanelPositions (UIParentPanelManager.lua:1192, the same path as
+-- ShowUIPanel), so the stored edge follows the AH's size now. A frame
+-- later (never inside the panel manager's own show or hide), out of
+-- combat, only while the AH holds the doublewide slot. UNVERIFIED (in game).
+local function relayout()
+    ns.After(0, function()
+        if InCombatLockdown() or type(UpdateUIPanelPositions) ~= "function" then return end
+        local f = host()
+        if not (f and f:IsShown()) then return end
+        if type(GetUIPanel) == "function" and GetUIPanel("doublewide") ~= f then return end
+        UpdateUIPanelPositions(f)
+    end, "AH panel layout")
+end
+
 -- Parks out of combat only. Safe to call again while parked.
 local function park()
     local f = host()
@@ -125,6 +144,7 @@ local function park()
     applyParked()
     state.parked = true
     state.undo = ns.AddUndo("unpark AuctionHouseFrame", restoreFrame, true)
+    relayout()
 end
 
 -- Unparks now, or after combat (keyed "ah park", so a newer unpark replaces
@@ -136,6 +156,7 @@ local function unpark()
         ns.RemoveUndo(state.undo)
         state.undo = nil
         restoreFrame()
+        relayout()   -- still up (owner switched mid-visit): its full width again
     end, "ah park", "AH unpark")
 end
 
@@ -325,6 +346,8 @@ end
 
 local function onHostHide()
     hideBar()
+    -- The profession takeover checks whether a profession took the AH's place.
+    ns.Fire("AHFrameHidden")
     -- The AH is closed and Blizzard has hidden its frame: hand it back now.
     if state.parked and not state.open then unpark() end
 end

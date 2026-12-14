@@ -634,6 +634,19 @@ function UI.Text(parent, role, color, opts)
     return fs
 end
 
+-- Gives a wrapping font string an explicit width and returns the height
+-- its text needs at that width (whole pixels). An explicit width makes the
+-- measure exact at once; a width that only comes from two anchors can
+-- still be the old one on the frame it changes. Anchor the string by one
+-- point only (e.g. TOPLEFT) when sizing it this way.
+function UI.FitTextHeight(fs, width)
+    width = math.max(1, math.floor((tonumber(width) or 1) + 0.5))
+    fs:SetWidth(width)
+    local h = fs:GetStringHeight() or 0
+    if (fs:GetText() or "") == "" then return 0 end
+    return math.ceil(h)
+end
+
 function UI.SetTextStyle(fs, role, color, size)
     if role then fs.esRole = role end
     if color then fs.esColor = color end

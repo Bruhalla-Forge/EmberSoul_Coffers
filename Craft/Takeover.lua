@@ -31,7 +31,10 @@
 -- out of date is opened with OpenTradeSkill inside that same click, while
 -- the frame is parked and our own windows stay shut (a "silent" visit);
 -- Recipes.lua saves it and it closes again. Out of combat, with no other
--- panel open (the Auction House included: opening a profession closes it).
+-- panel open. The Auction House may stay open where the profession fits
+-- beside it (fitsBesideAH); where it doesn't, or where an open closed the
+-- AH before (saved per build and screen), reads wait for the AH to close
+-- and the Open buttons ask twice.
 -- OpenTradeSkill is never called from a timer, event or signal: at login
 -- Forever refused it (ADDON_ACTION_BLOCKED, 0.2.1). If the game blocks it
 -- inside a click too, that is remembered for this client build
@@ -51,7 +54,7 @@
 -- DetachOpen(placeholder), SetSpellAttributes(button, spellID), CanOpen(id).
 -- Extras: FullWindow() (the compact window's "Full window" link),
 -- SpellFor(skillLineID), RefreshOverlays(), Open(skillLineID, onFail, confirmKey),
--- NeedsConfirm(), IsArmed(confirmKey, skillLineID), ClearConfirm(), ConfirmText(id),
+-- NeedsConfirm(), OpenClosesAH(), NoteOpenAtAH(), IsArmed(confirmKey, skillLineID), ClearConfirm(), ConfirmText(id),
 -- DirectOpenBroken(), ReadProfessions(source, preferID), ReadState(), ReadStatusText(),
 -- ReadButtonInfo(preferID), ReadTipText(), AttachRead(placeholder, skillLineID).
 -- Signals: OwnerChanged("prof", owner), ProfessionFrameShown(mode),
@@ -124,6 +127,7 @@ local reader = {
 local abortRead            -- abortRead(why), defined with the reader
 local whyNotNow            -- whyNotNow(source), defined with the reader
 local beginSpellRead       -- beginSpellRead(skillLineID), defined with the reader
+local besideOnShow         -- besideOnShow(), defined with the beside-the-AH sums
 local readWish = {}        -- placeholder -> true: its overlay reads (Read <profession>)
 
 -- Small helper: call a function on another module if it exists yet.
@@ -482,6 +486,8 @@ end
 
 local function onHostShow()
     state.open = true
+    -- An open or read at the AH: did it take the AH's place?
+    if besideOnShow then besideOnShow() end
     -- A quiet read (or a stopped one arriving late): parked, whoever owns it.
     local quiet = state.silent
     if not reader.active then
@@ -675,6 +681,8 @@ local function overlayClick(self)
     local p = self.esPlaceholder
     -- The confirmed second press (Auction House open) has now been used.
     if p and Takeover.IsArmed(p, wantedOpen[p]) then Takeover.ClearConfirm() end
+    -- The spell opens it beside the AH: if the AH closes right after, it didn't fit.
+    if p and not readWish[p] then Takeover.NoteOpenAtAH() end
     if p and type(p.esAfterOpen) == "function" then p.esAfterOpen(p) end
 end
 
@@ -1078,19 +1086,235 @@ local function doOpen(skillLineID, onFail)
 end
 
 ---------------------------------------------------------------------------
--- Two presses while the Auction House is open
+-- Beside the Auction House: does a profession fit, or does it close the AH?
 ---------------------------------------------------------------------------
 
--- Opening a profession makes the game's panel manager close the Auction
--- House. While it is open, each "Open <profession>" button (its confirm key:
--- the button itself, or a name for the key binding) asks first: the first
--- press only arms it, a second press on the same key for the same
--- profession within CONFIRM_TIME opens it. Away from the AH: one press.
+-- The AH is a "doublewide" panel (pushable 0, Blizzard_AuctionHouseFrame.lua:8)
+-- and ProfessionsFrame a pushable "left" one with checkFit
+-- (Blizzard_ProfessionsRegistration.lua). FramePositionDelegate:ShowUIPanel
+-- (UIParentPanelManager.lua:313-330) first scales the profession frame to
+-- fit (UpdateScaleForFit sets its scale to 1 or less, so parking it before
+-- the open changes nothing), then puts it in the right slot beside the AH
+-- if CanShowRightUIPanel passes, else in the left slot, which hides (and so
+-- closes) the AH. SetUIPanel("right") then re-places everything
+-- (UpdateUIPanelPositions:616), working RIGHT_OFFSET out again from the AH's
+-- own width and scale (ours parks it at 0.01) and checking the fit again.
+-- We redo both checks read-only: layout attributes, UIPanelWindows and the
+-- frames' sizes. Blizzard's GetUIPanelWidth is not called: on a frame the
+-- manager hasn't shown yet it writes the frame's layout attributes.
+local PROF_PANEL_WIDTH = 750   -- Camelot's professionsFrameWidthOverride (Blizzard_Professions/Camelot/Blizzard_ProfessionsFrame.lua:1)
+local CHECK_FIT_EXTRA = 20     -- CHECK_FIT_DEFAULT_EXTRA_WIDTH (UIParentPanelManager.lua:29)
+local AH_CLOSE_WAIT = 2        -- an open at the AH counts as pending this long (until the profession shows)
+
+local beside = {
+    savedKey = nil,        -- client.readClosesAH (saved)
+    last = nil,            -- the last fit sum (probe)
+    openAt = nil,          -- GetTime() of an open at the AH (pending until the profession shows)
+    openFit = false,       -- that open was expected to fit beside the AH
+    session = false,       -- an open closed the AH this session
+    ahHideAt = nil,        -- GetTime() of the AH frame's last hide
+    showAt = nil,          -- GetTime() of a profession show that an open or read at the AH caused
+    showKind = nil,        -- "open" | "read" for that show, until judged
+    showFit = false,       -- that show was expected to fit beside the AH
+}
+
+local function num(v)
+    if v == nil or ns.IsSecret(v) then return nil end
+    return tonumber(v)
+end
+
+-- A frame's panel-manager attribute, read only: the frame's own copy once
+-- the manager has set it, else the UIPanelWindows entry it is copied from.
+local function panelAttr(f, frameName, name)
+    if f and type(f.GetAttribute) == "function" then
+        local ok, defined = pcall(f.GetAttribute, f, "UIPanelLayout-defined")
+        if ok and defined and not ns.IsSecret(defined) then
+            local ok2, v = pcall(f.GetAttribute, f, "UIPanelLayout-" .. name)
+            if ok2 then return v end
+        end
+    end
+    local t = type(UIPanelWindows) == "table" and UIPanelWindows[frameName]
+    if type(t) == "table" then return t[name] end
+    return nil
+end
+
+-- The screen's key for the saved flag: client build and the panel space.
+local function screenKey(maxW)
+    local build = clientBuild()
+    if not (build and maxW) then return nil end
+    return build .. "@" .. tostring(math.floor(maxW + 0.5))
+end
+
+-- true / false: a profession opens beside the AH (it stays open); nil when
+-- the sums can't be done. Second value: the numbers (probe).
+local function fitsBesideAH()
+    local info = {}
+    if type(GetUIPanelLayoutAttribute) ~= "function" or type(GetMaxUIPanelsWidth) ~= "function" then
+        info.why = "layout functions missing"
+        return nil, info
+    end
+    local okM, maxW = pcall(GetMaxUIPanelsWidth)
+    local okR, stored = pcall(GetUIPanelLayoutAttribute, "RIGHT_OFFSET")
+    local okL, leftOff = pcall(GetUIPanelLayoutAttribute, "LEFT_OFFSET")
+    maxW, stored, leftOff = okM and num(maxW), okR and num(stored), okL and num(leftOff)
+    if not (maxW and stored and leftOff) then
+        info.why = "layout numbers unreadable"
+        return nil, info
+    end
+    -- The profession panel's width once ShowUIPanel has scaled it to fit
+    -- (only the width ratio: a height ratio could only make it narrower).
+    local pf = host()
+    local w = num(panelAttr(pf, "ProfessionsFrame", "width"))
+    if not w and pf then w = num(pf:GetWidth()) end
+    if not w or w <= 0 then w = PROF_PANEL_WIDTH end
+    w = w + (num(panelAttr(pf, "ProfessionsFrame", "extraWidth")) or 0)
+    local fitExtra = num(panelAttr(pf, "ProfessionsFrame", "checkFitExtraWidth")) or CHECK_FIT_EXTRA
+    local parentW = num(UIParent:GetWidth())
+    local scale = 1
+    if parentW and parentW > 0 and (w + fitExtra) > 0 then
+        local r = parentW / (w + fitExtra)
+        if r < 1 then scale = r end
+    end
+    local profW = w * scale
+    -- RIGHT_OFFSET as UpdateUIPanelPositions works it out again from the AH.
+    local again = stored
+    local ah = _G.AuctionHouseFrame
+    if type(ah) == "table" and type(ah.GetWidth) == "function" then
+        local aw = num(panelAttr(ah, "AuctionHouseFrame", "width")) or num(ah:GetWidth()) or 0
+        aw = aw + (num(panelAttr(ah, "AuctionHouseFrame", "extraWidth")) or 0)
+        local as = num(ah:GetScale()) or 1
+        again = leftOff + aw * as + (num(panelAttr(ah, "AuctionHouseFrame", "xoffset")) or 0)
+    end
+    local need = math.max(stored, again) + profW
+    info.maxW, info.stored, info.again, info.profW, info.scale, info.need = maxW, stored, again, profW, scale, need
+    info.key = screenKey(maxW)
+    return need <= maxW, info
+end
+
+-- Opening a profession now would close the Auction House: it is open, and
+-- either the profession doesn't fit beside it or it closed it before on
+-- this build and screen (saved). Not open: false.
+local function openClosesAH()
+    if not call(ns.AH, "IsOpen") then return false end
+    local fits, info = fitsBesideAH()
+    beside.last = info
+    if fits ~= true then return true end
+    if beside.session then return true end
+    if beside.savedKey ~= nil and beside.savedKey == info.key then return true end
+    return false
+end
+Takeover.OpenClosesAH = openClosesAH
+
+-- Saves that opening a profession closed the AH on this build and screen;
+-- from now on the old way: close it first (reads), press twice (Open).
+-- Returns true the first time this session (the caller's chat line).
+local function rememberAHCloses()
+    local first = not beside.session
+    beside.session = true   -- this session, even if the key can't be worked out
+    local _, info = fitsBesideAH()
+    local key = info.key
+    if key and beside.savedKey ~= key then
+        beside.savedKey = key
+        if Data.db and not Data.readOnly then
+            if type(Data.db.client) ~= "table" then Data.db.client = {} end
+            Data.db.client.readClosesAH = key
+        end
+    end
+    return first
+end
+
+-- A profession opened beside the AH and the AH stayed: forget that it
+-- closed it before (this session and saved), so one press opens again.
+local function forgetAHCloses()
+    beside.session = false
+    if beside.savedKey == nil then return end
+    beside.savedKey = nil
+    if Data.db and not Data.readOnly and type(Data.db.client) == "table" then
+        Data.db.client.readClosesAH = nil
+    end
+end
+
+-- An open at the AH just went out (our button or its spell overlay):
+-- pending until the profession shows (besideOnShow judges it then).
+local function noteOpenAtAH()
+    if not call(ns.AH, "IsOpen") then return end
+    beside.openAt = GetTime()
+    beside.openFit = not openClosesAH()
+end
+Takeover.NoteOpenAtAH = noteOpenAtAH
+
+-- The profession took the AH's place (judged once per show). Only news
+-- where the sums said it fits (else closing the AH was expected).
+local function tookAHPlace()
+    local kind, fit = beside.showKind, beside.showFit
+    beside.showKind = nil
+    if not kind or not fit then return end
+    if rememberAHCloses() then
+        if kind == "read" then
+            ns.Print("Reading closed the auction house on this screen; Coffers will wait until you close it from now on.")
+        else
+            ns.Print("Opening a profession closed the auction house on this screen; Coffers will ask first from now on.")
+        end
+    end
+end
+
+-- The profession frame showed. When an open or read at the AH caused it,
+-- judge the fit: the panel manager hides the AH in the same call as the
+-- profession's show, before it (SetUIPanel "left", or UpdateUIPanelPositions
+-- finding the right slot too narrow), so a misfit is an AH hide in this
+-- same frame. The AH still up: it fit.
+besideOnShow = function()
+    local now = GetTime()
+    local kind, fit
+    if reader.active and reader.atAH then
+        kind, fit = "read", true   -- reads only start at the AH where it fits
+    elseif beside.openAt and now - beside.openAt <= AH_CLOSE_WAIT then
+        kind, fit = "open", beside.openFit
+    end
+    beside.openAt = nil
+    if not kind then
+        beside.showAt, beside.showKind = nil, nil
+        return
+    end
+    beside.showAt, beside.showKind, beside.showFit = now, kind, fit
+    if beside.ahHideAt == now then
+        tookAHPlace()
+        return
+    end
+    local ah = _G.AuctionHouseFrame
+    if type(ah) == "table" and type(ah.IsShown) == "function" and ah:IsShown() and call(ns.AH, "IsOpen") then
+        forgetAHCloses()
+    end
+end
+
+-- The AH frame hid. In the same frame as a profession show from an open
+-- at the AH (in case the order is ever the other way round): a misfit.
+local function besideOnAHHide()
+    local now = GetTime()
+    beside.ahHideAt = now
+    local f = host()
+    if beside.showKind and beside.showAt == now and f and f:IsShown() then tookAHPlace() end
+end
+
+ns.Listen("DataReady", function(db)
+    local saved = type(db) == "table" and type(db.client) == "table" and db.client.readClosesAH or nil
+    beside.savedKey = type(saved) == "string" and saved or nil
+end, "profession beside ah saved")
+
+---------------------------------------------------------------------------
+-- Two presses while opening would close the Auction House
+---------------------------------------------------------------------------
+
+-- Where a profession can't open beside the Auction House (openClosesAH),
+-- each "Open <profession>" button (its confirm key: the button itself, or
+-- a name for the key binding) asks first: the first press only arms it, a
+-- second press on the same key for the same profession within CONFIRM_TIME
+-- opens it. Where it fits beside the AH, or away from the AH: one press.
 local CONFIRM_TIME = 5
 local confirm = { key = nil, skill = nil, timer = nil }
 
 function Takeover.NeedsConfirm()
-    return call(ns.AH, "IsOpen") and true or false
+    return openClosesAH() and true or false
 end
 
 function Takeover.IsArmed(confirmKey, skillLineID)
@@ -1151,7 +1375,13 @@ function Takeover.Open(skillLineID, onFail, confirmKey)
         abortRead("you opened a profession")
         return false, againText(skillLineID)
     end
-    return doOpen(skillLineID, onFail)
+    -- An open at the AH: noted before the call, which may show the
+    -- profession (and close the AH) before it returns.
+    local atAH = call(ns.AH, "IsOpen") and not isLive(skillLineID)
+    if atAH then noteOpenAtAH() end
+    local ok, msg = doOpen(skillLineID, onFail)
+    if atAH and not ok then beside.openAt = nil end
+    return ok, msg
 end
 
 ---------------------------------------------------------------------------
@@ -1174,12 +1404,16 @@ local BUSY_FRAMES = { "AuctionHouseFrame", "MailFrame", "BankFrame", "MerchantFr
 local PANEL_SLOTS = { "left", "center", "right", "doublewide", "fullscreen" }
 
 -- The name of an open panel, or nil. GetUIPanel(key): UIParentPanelManager.lua:946.
+-- The Auction House counts only where opening a profession would close it
+-- (openClosesAH); where one fits beside it, the read goes ahead.
 local function busyPanel()
-    if call(ns.AH, "IsOpen") then return "AuctionHouseFrame" end
+    local ahOpen = call(ns.AH, "IsOpen") and true or false
+    if ahOpen and openClosesAH() then return "AuctionHouseFrame" end
+    local ah = _G.AuctionHouseFrame
     if type(GetUIPanel) == "function" then
         for _, key in ipairs(PANEL_SLOTS) do
             local ok, f = pcall(GetUIPanel, key)
-            if ok and type(f) == "table" then
+            if ok and type(f) == "table" and not (ahOpen and f == ah) then
                 local name = f.GetName and f:GetName()
                 return name or key
             end
@@ -1187,7 +1421,9 @@ local function busyPanel()
     end
     for _, name in ipairs(BUSY_FRAMES) do
         local f = _G[name]
-        if type(f) == "table" and type(f.IsShown) == "function" and f:IsShown() then return name end
+        if type(f) == "table" and not (ahOpen and f == ah) and type(f.IsShown) == "function" and f:IsShown() then
+            return name
+        end
     end
     return nil
 end
@@ -1308,7 +1544,8 @@ local function waitText(why, detail, item)
     if why == "combat" then return "In combat. After the fight, " .. press .. "." end
     if why == "panel" then
         if detail == "AuctionHouseFrame" then
-            return "Opening a profession closes the auction house. Close it, then " .. press .. "."
+            return "On this screen a profession can't open next to the auction house. Close the auction house, then "
+                .. press .. "."
         end
         return "Close the open window, then " .. press .. "."
     end
@@ -1364,7 +1601,9 @@ function Takeover.ReadTipText(preferID)
         if Takeover.HasCraftingProfession() == false then return "This character has no crafting profession yet." end
         return "Your crafting professions are all read."
     end
-    return "Opens " .. tostring(item.name) .. " out of sight for a moment and saves its recipes. One profession per press."
+    local tip = "Opens " .. tostring(item.name) .. " out of sight for a moment and saves its recipes. One profession per press."
+    if call(ns.AH, "IsOpen") then tip = tip .. " The auction house stays open." end
+    return tip
 end
 
 local function stopTimer()
@@ -1380,6 +1619,7 @@ local function finishRead(result)
     reader.active = false
     reader.phase = nil
     reader.cur = nil
+    reader.atAH = false
     reader.last = { at = time(), source = reader.source, result = result }
     -- Quiet only while our frame is still up (the hide job needs it);
     -- otherwise the player's next open would be taken for a read.
@@ -1405,6 +1645,7 @@ local REASONS = {
     ["you opened a profession"] = "you opened a profession",
     ["blocked"] = "the game blocked it",
     ["not opened"] = "the game didn't open it",
+    ["auction house closed"] = "it closed the auction house",
 }
 
 local function recipeCount(skillLineID)
@@ -1436,7 +1677,8 @@ local function announce(item, result)
 end
 
 -- Stops the read: closes what it opened and hands the frame back.
-abortRead = function(why)
+-- quiet: no chat line (the caller prints its own).
+abortRead = function(why, quiet)
     if not reader.active then return end
     local item = reader.cur
     stopTimer()
@@ -1466,7 +1708,7 @@ abortRead = function(why)
         end, "prof read hide", "profession read hide")
     end, "profession read stop")
     finishRead("stopped: " .. tostring(why))
-    announce(item, why)
+    if not quiet then announce(item, why) end
 end
 
 -- The player talked to something (vendor, mailbox, banker...): stop.
@@ -1511,6 +1753,7 @@ local function beginRead(source, item)
     reader.serial = reader.serial + 1
     reader.token = reader.token + 1
     reader.lateUntil = nil
+    reader.atAH = call(ns.AH, "IsOpen") and true or false   -- read beside the AH (close check)
     state.silent = true
     ns.On("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", onInteraction, "profession read interaction")
     local token = reader.token
@@ -1706,6 +1949,31 @@ ns.Listen("PlayerReady", function()
     end
 end, "profession read ready")
 
+-- Safety net for the fit sums: the AH frame hid in the same frame as a
+-- profession show from an open or read at it (besideOnShow / besideOnAHHide).
+-- The profession took the AH's place after all: from now on (saved for this
+-- build and screen) reads wait for the AH to close and Open asks twice
+-- there. A read that is running goes on: the profession is open, parked and
+-- quiet either way.
+--
+-- A profession beside the AH moves to the left slot when the AH hides
+-- (MoveUIPanel), and the panel manager's fit check sets its scale back to 1
+-- (checkFit): a parked frame would then be full size, see-through, with
+-- children still taking clicks. Park it again a frame later (after
+-- Blizzard's HideUIPanel), or after the fight.
+local function reparkSoon()
+    ns.After(0, function()
+        ns.AfterCombat(function()
+            local f = host()
+            if state.parked and f and f:IsShown() then park() end
+        end, "prof repark", "profession repark")
+    end, "profession repark check")
+end
+
+ns.Listen("AHFrameHidden", function()
+    besideOnAHHide()
+    reparkSoon()
+end, "profession beside ah hidden")
 -- The pages' read text and button follow the Auction House and combat.
 ns.Listen("AHOpened", function() fireRead() end, "profession read ah opened")
 ns.Listen("AHClosed", function() fireRead() end, "profession read ah closed")
@@ -1755,6 +2023,7 @@ ns.Listen("AHOpened", function() Takeover.RefreshOverlays() end, "profession ope
 ns.Listen("AHClosed", function()
     Takeover.ClearConfirm()
     Takeover.RefreshOverlays()
+    reparkSoon()   -- the profession may have moved to the AH's slot (see reparkSoon)
 end, "profession open ah closed")
 
 ns.Listen("PlayerReady", function()
@@ -1861,6 +2130,17 @@ ns.Probe.Register("prof", function(add)
     end
     local why, detail = whyNotNow(direct.broken and "spell" or "click")
     add("a read could start now: %s%s", why and ("no, " .. why) or "yes", detail and (" (" .. tostring(detail) .. ")") or "")
+    local fits, fi = fitsBesideAH()
+    if fi.need then
+        add("profession beside the AH: fits %s (needs %.0f of %.0f: RIGHT_OFFSET stored %.0f, from the AH %.0f, profession %.0f at scale %.3f)",
+            fits and "yes" or "no", fi.need, fi.maxW, fi.stored, fi.again, fi.profW, fi.scale)
+    else
+        add("profession beside the AH: can't tell (%s)", tostring(fi.why))
+    end
+    local savedCloses = Data.db and type(Data.db.client) == "table" and Data.db.client.readClosesAH or nil
+    add("opening closes the AH: saved for %s, this screen %s, seen this session %s, now %s",
+        tostring(savedCloses or "none"), tostring(fi.key), yesno(beside.session),
+        call(ns.AH, "IsOpen") and yesno(openClosesAH()) or "AH not open")
     for id, e in pairs(profSpells) do
         add("profession %s (%s): spell %s, CanTradeSkillShowCraftingUI %s (T19)",
             tostring(e.name), tostring(id), tostring(e.spellID), tostring(e.craftUI))

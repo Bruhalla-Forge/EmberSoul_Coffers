@@ -821,9 +821,19 @@ local function updateGold()
     goldWidget:SetWidth(math.floor(m:GetUnboundedStringWidth() + 14 + 0.5))
 end
 
+-- The market card's height follows its two lines (the font size is a
+-- setting): never shorter than the 50 px it has at the usual sizes.
+local function sizeMarketCard()
+    if not marketCard then return end
+    local lh = marketCard.esLabel:GetStringHeight() or 0
+    local vh = marketCard.esValue:GetStringHeight() or 0
+    marketCard:SetHeight(math.max(50, math.ceil(9 + lh + 4 + vh + 9)))
+end
+
 local function updateMarket()
     if not marketCard then return end
     marketCard.esValue:SetText(Data.MarketLabel(Data.MarketKey()))
+    sizeMarketCard()
 end
 
 local function updateChar()
@@ -865,6 +875,7 @@ Window.RegisterSidebar("market", { order = 100, build = function(parent)
     -- point would pin the vertical centre and squash the string).
     value:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", 10, 9)
     value:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -10, 9)
+    card.esLabel = label
     card.esValue = value
     marketCard = card
     updateMarket()
@@ -1174,6 +1185,7 @@ ns.Listen("SetupDone", updateMarket, "window setup")
 -- Widths that depend on the font are measured after every repaint.
 ns.Listen("ThemeChanged", updateGold, "window theme")
 ns.Listen("ThemeChanged", layoutStatus, "window status theme")
+ns.Listen("ThemeChanged", sizeMarketCard, "window market theme")
 
 -- A new resolution or UI scale changes how big the window may be.
 local function screenChanged()

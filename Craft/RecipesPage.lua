@@ -527,8 +527,9 @@ local function readClick(v)
     Pages.RefreshView(v)
 end
 
--- The Auction House is open: opening a profession would close it, so a
--- read can't run until it closes, and the buttons say so.
+-- The Auction House is open and a profession can't open beside it on this
+-- screen (Takeover.NeedsConfirm): a read waits until it closes, and the
+-- buttons say so.
 local function ahOpen() return call(Takeover(), "NeedsConfirm") and true or false end
 
 local function readTipBody()
@@ -565,7 +566,7 @@ local function noRecipesState(char, skill)
     if type(status) == "string" then return "No saved recipes", status, true, true end
     if ahOpen() then
         return "No saved recipes",
-            "Opening a profession closes the auction house. Close it, then press Read my professions.", true
+            "On this screen a profession can't open next to the auction house. Close the auction house, then press Read my professions.", true
     end
     return "No saved recipes",
         "Coffers reads one profession out of sight each time you open Crafting. Press Read my professions to read it now.", true
@@ -1757,12 +1758,16 @@ local function layoutSide()
         y = y + 26 + 4
     end
     y = y + 2
+    -- The note wraps: it is measured at the card's own width (the nav's,
+    -- less its insets, before the card has one), so the card grows to fit.
     side.esNote:ClearAllPoints()
     side.esNote:SetPoint("TOPLEFT", side, "TOPLEFT", 10, -y)
-    side.esNote:SetPoint("TOPRIGHT", side, "TOPRIGHT", -10, -y)
+    local w = side:GetWidth() or 0
+    if w <= 0 then w = ((side:GetParent() and side:GetParent():GetWidth()) or 0) - 16 end
     local nh = 30
-    if (side:GetWidth() or 0) > 0 then nh = floor((side.esNote:GetStringHeight() or 30) + 0.5) end
-    side:SetHeight(y + nh + 10)
+    if w > 20 then nh = UI.FitTextHeight(side.esNote, w - 20) end
+    local h = floor(y + nh + 10 + 0.5)
+    if math.abs((side:GetHeight() or 0) - h) >= 1 then side:SetHeight(h) end
 end
 
 local function refreshSide()
@@ -1797,6 +1802,7 @@ if Window.RegisterSidebar then
             text = "Alts' recipes are saved each time they open a profession." })
         card:SetHeight(80)
         card:HookScript("OnSizeChanged", ns.Guard(layoutSide, "recipes of size"))
+        card:HookScript("OnShow", ns.Guard(layoutSide, "recipes of show"))
         side = card
         refreshSide()
         return card
@@ -1906,6 +1912,8 @@ ns.Listen("ProfessionReadChanged", function(rs)
     end
 end, "recipes read progress")
 ns.Listen("PlayerReady", function() refreshSide() end, "recipes of ready")
+-- Fonts follow the look: re-measure the Recipes of note after a repaint.
+ns.Listen("ThemeChanged", function() layoutSide() end, "recipes of theme")
 ns.Listen("SetupDone", function() refreshSide() end, "recipes of setup")
 ns.Listen("SettingsChanged", function(path)
     if type(path) ~= "string" then return end

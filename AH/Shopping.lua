@@ -471,7 +471,7 @@ end)
 -- Search them all (one search per item, through the search queue)
 ---------------------------------------------------------------------------
 
-local refreshPanel, refreshCard -- defined below
+local refreshPanel, refreshCard, layoutCard -- defined below
 
 local function sorts()
     return {
@@ -1096,8 +1096,7 @@ Window.RegisterSidebar("shopping", {
         label:SetPoint("TOPLEFT", c, "TOPLEFT", 10, -9)
         c.esOpen = UI.Button(c, "Nothing to buy", function() Shopping.ShopAtAH() end, { width = 100, height = 24,
             tooltip = "Shopping list", tooltipBody = "Opens the list on the Browse page." })
-        c.esOpen:SetPoint("TOPLEFT", c, "TOPLEFT", 8, -26)
-        c.esOpen:SetPoint("TOPRIGHT", c, "TOPRIGHT", -8, -26)
+        c.esLabel = label
         c.esSearch = UI.Button(c, "Search them all", function()
             Shopping.ShopAtAH()
             Shopping.SearchAll(IsShiftKeyDown())
@@ -1107,10 +1106,23 @@ Window.RegisterSidebar("shopping", {
         c.esSearch:SetPoint("TOPRIGHT", c.esOpen, "BOTTOMRIGHT", 0, -4)
         UI.Script(c, "OnShow", function() refreshCard() end, "shopping card show")
         card = c
+        layoutCard()
         refreshCard()
         return c
     end,
 })
+
+-- The buttons sit under the label and the card's height follows them (the
+-- font size is a setting): never higher or shorter than at the usual sizes.
+layoutCard = function()
+    if not card then return end
+    local y = math.max(26, math.ceil(9 + (card.esLabel:GetStringHeight() or 0) + 6))
+    card.esOpen:ClearAllPoints()
+    card.esOpen:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -y)
+    card.esOpen:SetPoint("TOPRIGHT", card, "TOPRIGHT", -8, -y)
+    card:SetHeight(y + 24 + 4 + 22 + 10)
+end
+ns.Listen("ThemeChanged", function() layoutCard() end, "shopping card theme")
 
 ---------------------------------------------------------------------------
 -- Signals
