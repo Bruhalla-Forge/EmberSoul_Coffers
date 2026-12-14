@@ -4,7 +4,7 @@
 
 Made for **WoW: Forever**.
 
-> **Early release.** Everything planned for the first version is here: setup, prices, full scans, tooltips, the whole Auction House, professions and crafting, and now the gold side: an Overview, a gold ledger, a mailbox helper, Insights, a tooltip advisor and an Appearance page. Feedback and bug reports are very welcome.
+> **Early release.** Everything planned for the first version is here: setup, prices, full scans, tooltips, the whole Auction House, professions and crafting, and now the gold side: an Overview, a gold ledger, our own mailbox, Insights, a tooltip advisor and an Appearance page. Feedback and bug reports are very welcome.
 
 ---
 
@@ -27,9 +27,11 @@ Made for **WoW: Forever**.
 - Gold that changed while you were away is booked as **Not seen**, so the ledger always matches your real gold. A **Balanced** check shows it.
 - Daily in-and-out bars, totals per source, every entry with its item, and **Copy as text**.
 
-### Mailbox helper
-- A small panel beside the mailbox shows the gold waiting and your letters by kind.
+### Mailbox
+- Open a mailbox and the window's **Mailbox** pages replace the game's mail window. Prefer the game's? One click on the swap icon, or in Settings.
+- **Inbox**: your letters by kind, with sender, gold, COD, attachments and time left. Read a letter or an auction invoice, take its gold or any item, **Take all**, **Reply**, and **Return** or **Delete** (they ask first).
 - **Collect next** and **Gold next** take one letter per press, from the buttons or a key. COD and GM letters are skipped, and items wait when your bags are full.
+- **Send**: name suggestions with your own characters first, gold or cash on delivery, up to 12 attachments from a bag list, and the postage before you send.
 - Gold waiting in the mail is remembered for every character.
 - Your auction sale letters measure the real Auction House cut, so your prices and profits use it.
 
@@ -74,7 +76,7 @@ Made for **WoW: Forever**.
 - Your active, sold and expired auctions in one place, updated as soon as you post, with an alert when you're undercut.
 - **Cancel next undercut** shows the cost before it cancels.
 - **Repost next expired** puts expired items back up at your last price.
-- **Collect from mailbox** takes you to the mailbox helper.
+- **Collect from mailbox** takes you to the Inbox.
 
 ### Recipes for all your characters
 - When you click into Crafting, Coffers reads a new or out-of-date profession out of sight for a moment and tells you when it is done, so your recipes are there without opening the profession first. One profession per click, or press Read my professions. You can turn this off in Settings.
@@ -120,7 +122,7 @@ Made for **WoW: Forever**.
 ## How to use it
 
 - Type **/coffers** (or **/cof**) to open the window, or use the AddOns menu on the minimap. It opens on the Overview.
-- Visit an auctioneer and the Auction House pages open. Open a profession and our profession window opens. Open a mailbox and the mailbox helper appears beside it.
+- Visit an auctioneer and the Auction House pages open. Open a profession and our profession window opens. Open a mailbox and the Inbox opens.
 - **/coffers craft** opens the crafting pages. **/coffers ledger** opens the gold ledger. **/coffers settings** opens the settings.
 - **/coffers look** opens the Appearance page. **/coffers help** lists every command.
 - Key bindings are under **EmberSoul Coffers** in the game's Keybindings options.

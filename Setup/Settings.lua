@@ -4,10 +4,10 @@
 -- plain frame: our window's Settings page (registered below, in the nav's
 -- bottom slot), or a UI addon's own frame (EmberSoulCoffersAPI.Settings).
 -- A panel is rounded cards:
---   left: Auction House window, Profession window, Selling (AH/Rules.lua),
+--   left: Auction House window, Profession window, Mailbox window (who
+--         runs the mailbox, Mail/Takeover.lua), Selling (AH/Rules.lua),
 --         Tooltip lines and the sell-or-vendor margin (Tooltip.lua);
---   right: Appearance (a link to its page, Look/Appearance.lua), Alerts,
---          Mailbox (Gold/Mail.lua).
+--   right: Appearance (a link to its page, Look/Appearance.lua), Alerts.
 -- The look controls live on the Appearance page since 0.3.0.
 -- Two columns when every card fits at half the width, one otherwise; it
 -- scrolls when taller than its frame. Changes apply at once, and every
@@ -169,6 +169,45 @@ local function buildProfOwnerCard(parent, c)
     return card
 end
 
+-- Who runs the mailbox (settings.owners.mail): Coffers' Mailbox pages or the
+-- game's window. Same idiom as the cards above; no DaylightUI choice (we
+-- step aside by ourselves while its Mailbox window is on, see the note row).
+local function buildMailOwnerCard(parent, c)
+    local card = newCard(parent, "Mailbox window")
+    local r = addRow(card, 1)
+    c.mailOwner = UI.OptionGroup(r, {
+        { value = "coffers", title = "EmberSoul Coffers", desc = "Replaces the game's mailbox: inbox, letters and sending." },
+        { value = "blizzard", title = "The game's own window",
+          desc = "Blizzard's window. Coffers still books your mail gold." },
+    }, function(value)
+        -- A player's pick (SetValue never calls this). Mail/Takeover.lua
+        -- hears SettingsChanged and hands the mailbox over.
+        Data.Set("owners.mail", value)
+        Data.Set("owners.mailChosen", true)
+    end, { height = 52, gap = 6 })
+    c.mailOwner:SetPoint("TOPLEFT", r, "TOPLEFT", 0, 0)
+    c.mailOwner:SetPoint("TOPRIGHT", r, "TOPRIGHT", 0, 0)
+    r:SetHeight(c.mailOwner:GetHeight())
+    r.esH = c.mailOwner:GetHeight()
+    r.esNeed = function() return OWNER_NEED end
+    -- Why the game's (or DaylightUI's) mailbox opens anyway; hidden when nothing to say.
+    local rn = addRow(card, 1)
+    c.mailNote = UI.Text(rn, "small", "warn", { wrap = true, justifyV = "TOP" })
+    c.mailNote:SetPoint("TOPLEFT", rn, "TOPLEFT", 0, 0)
+    c.mailNote:SetPoint("TOPRIGHT", rn, "TOPRIGHT", 0, 0)
+    c.mailNoteRow = rn
+    rn.esOff = true
+    -- The auction house cut used for AH sale letters (Gold/Mail.lua measures it).
+    local rc = addRow(card, 18)
+    c.mailCut = UI.Text(rc, "small", "textDim")
+    c.mailCut:SetPoint("LEFT", rc, "LEFT", 0, 0)
+    UI.AttachTooltip(rc, "Auction house cut",
+        "What the auction house keeps from a sale. Measured from your sale letters once one arrives; 5% until then.")
+    rc:EnableMouse(true)
+    rc.esNeed = function() return math.ceil(c.mailCut:GetUnboundedStringWidth() or 0) end
+    return card
+end
+
 local function buildAlertsCard(parent, c)
     local card = newCard(parent, "Alerts")
     local r = addRow(card, 22)
@@ -196,12 +235,12 @@ local function buildCards(p)
     local prof = buildProfOwnerCard(child, c)
     -- AH/Rules.lua: Selling (default and item-type rules). Tooltip.lua:
     -- Tooltip lines and the sell-or-vendor margin. Look/Appearance.lua: a
-    -- link to the Appearance page. Gold/Mail.lua: Mailbox.
+    -- link to the Appearance page.
     local selling = externalCard(ns.AH and ns.AH.Rules, child)
     local tooltip = externalCard(ns.Tooltip, child)
     local appearance = externalCard(ns.Look, child)
     local alerts = buildAlertsCard(child, c)
-    local mailbox = externalCard(ns.Mail, child)
+    local mailbox = buildMailOwnerCard(child, c)
     c.left, c.right, c.cards = {}, {}, {}
     local function put(list, card)
         if not card then return end
@@ -210,11 +249,11 @@ local function buildCards(p)
     -- One by one: a missing card is nil, and ipairs would stop there.
     put(c.left, owner)
     put(c.left, prof)
+    put(c.left, mailbox)
     put(c.left, selling)
     put(c.left, tooltip)
     put(c.right, appearance)
     put(c.right, alerts)
-    put(c.right, mailbox)
     for _, card in ipairs(c.left) do put(c.cards, card) end
     for _, card in ipairs(c.right) do put(c.cards, card) end
 end
@@ -414,6 +453,22 @@ local function sync(p)
     if profOwner == "daylight" and not profDaylightOn() then profOwner = nil end
     c.profOwner:SetValue(profOwner)
     c.autoRead:SetChecked(Data.Get("craft.autoRead") ~= false)
+    c.mailOwner:SetValue(Data.Get("owners.mail") == "blizzard" and "blizzard" or "coffers")
+    local MT = ns.Mail and ns.Mail.Takeover
+    local why = MT and type(MT.StepAsideReason) == "function" and MT.StepAsideReason() or nil
+    c.mailNote:SetText(why or "")
+    c.mailNoteRow.esOff = (why == nil)
+    if why then
+        -- Measured at the narrowest a card gets (OWNER_NEED), so it fits any wider one.
+        local h = math.max(12, UI.FitTextHeight(c.mailNote, OWNER_NEED))
+        c.mailNote:ClearAllPoints()
+        c.mailNote:SetPoint("TOPLEFT", c.mailNoteRow, "TOPLEFT", 0, 0)
+        c.mailNote:SetPoint("TOPRIGHT", c.mailNoteRow, "TOPRIGHT", 0, 0)
+        c.mailNoteRow:SetHeight(h)
+        c.mailNoteRow.esH = h
+    end
+    local cut = ns.Mail and type(ns.Mail.CutText) == "function" and ns.Mail.CutText() or nil
+    c.mailCut:SetText(cut or "")
     c.undercut:SetChecked(Data.Get("alerts.undercut") and true or false)
     layout(p)
 end
@@ -616,11 +671,12 @@ ns.Probe.Register("options", function(add)
     end
     add("settings panels built: %d (shown %d), columns: %s", #panels, shown,
         #cols > 0 and table.concat(cols, ", ") or "none")
-    add("cards from other modules: Selling %s, Tooltip lines %s, Appearance %s, Mailbox %s",
+    add("cards from other modules: Selling %s, Tooltip lines %s, Appearance %s",
         tostring(type(ns.AH.Rules) == "table" and type(ns.AH.Rules.BuildSettingsCard) == "function"),
         tostring(type(ns.Tooltip.BuildSettingsCard) == "function"),
-        tostring(type(ns.Look.BuildSettingsCard) == "function"),
-        tostring(type(ns.Mail.BuildSettingsCard) == "function"))
+        tostring(type(ns.Look.BuildSettingsCard) == "function"))
+    add("mailbox window saved: %s, chosen: %s", tostring(Data.Get("owners.mail")),
+        tostring(Data.Get("owners.mailChosen")))
     add("profession window saved: %s, DaylightUI's on (Craft takeover says): %s",
         tostring(Data.Get("owners.prof")), tostring(profDaylightOn()))
     local look = Data.Look()

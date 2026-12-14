@@ -1,38 +1,46 @@
--- EmberSoul Coffers: the mailbox helper (GPL-3.0, see Core.lua).
+-- EmberSoul Coffers: the mailbox data layer (GPL-3.0, see Core.lua).
 --
--- A small panel of our own beside the game's mail window (anchored to
--- MailFrame, never parented into it or changing it). It shows the gold
--- waiting, the letters by kind (auction sales, bought, expired, from
--- players, other, COD and GM letters skipped), progress for this visit, and
--- two buttons:
---   * Collect next: the next letter's gold, else its next item;
---   * Gold next: gold only.
--- Each press (or a press of its key binding) makes exactly one take
--- (TakeInboxMoney or TakeInboxItem, treated as restricted). Nothing here
--- loops or takes from a timer or an event (plan decision 8). The buttons
--- wait for the inbox to load after MAIL_SHOW and for each take to finish
--- (MAIL_INBOX_UPDATE / MAIL_SUCCESS / MAIL_FAILED, T27).
+-- Reads the inbox, decides what each letter is, and makes every mail take,
+-- return and delete. The pages are Mail/Inbox.lua and Mail/Send.lua; who
+-- runs the game's mail window is Mail/Takeover.lua. This file has no
+-- window of its own.
 --
--- Skipped: COD letters, GM letters, any letter or item that failed this
--- visit, and items while your bags are full (gold is still taken).
+-- Letters are read live while the mailbox is open (Mail.Letters, Find,
+-- Letter); nothing of the inbox is saved except the gold waiting.
+-- Kinds: auction sales, bought, expired, outbid refunds, from players,
+-- other, COD and GM letters.
+--
+-- Every action makes exactly one game call, synchronously inside the
+-- player's own click or key press (treated as restricted, T41):
+--   * Collect next (and its key): the next letter's gold, else its next
+--     item. Gold next: gold only. Both skip COD and GM letters, any letter
+--     or item that failed this visit, and items while your bags are full;
+--   * Mail.TakeMoney, TakeItem, TakeAll (AutoLootMailItem: the whole
+--     letter in one call), Return, Delete: from the Inbox page.
+-- Nothing here loops or takes from a timer or an event (plan decision 8).
+-- Actions wait for the inbox to load after MAIL_SHOW and for the last one
+-- to finish (MAIL_INBOX_UPDATE / MAIL_SUCCESS / MAIL_FAILED, T27), and for
+-- a letter being sent (Mail/Send.lua).
 --
 -- Before every gold take the Ledger is told what is coming (Ledger.Expect):
 -- auction sales (from the invoice), mail from players, outbid refunds, or
--- other mail. Seller invoices also measure the real auction house cut
--- (settings.ahCutPct, settings.ahCutMeasured; T28).
+-- other mail; a COD payment goes out as mail to players. Seller invoices
+-- also measure the real auction house cut (settings.ahCutPct,
+-- settings.ahCutMeasured; T28).
 --
--- Saved: chars[me].mailWaiting = { copper, count, at } (contract 5.1),
--- settings.ahCutPct / ahCutMeasured (Data.Set) and settings.mail.panel
--- (the settings card).
+-- Saved: chars[me].mailWaiting = { copper, count, at } (contract 5.1) and
+-- settings.ahCutPct / ahCutMeasured (Data.Set).
 --
 -- Signals: fires MailChanged (open) on MAIL_SHOW, MAIL_CLOSED, inbox
--- updates (debounced) and after each take.
+-- updates and after each action.
 --
--- API (contract 3.2): Mail.Open, IsOpen, Waiting, TotalWaiting,
--- CollectNextClick, GoldNextClick, NextState, BuildSettingsCard.
+-- API (contract 3.2): Mail.Open, IsOpen, IsReady, Waiting, TotalWaiting,
+-- CollectNextClick, GoldNextClick, NextState, Progress, Note, Summary,
+-- Letters, Find, Letter, CanAct, CanDelete, TakeMoney, TakeItem, TakeAll,
+-- Return, Delete, GROUPS, MaxAttachments, CutText.
 
 local ADDON, ns = ...
-local UI, Theme, Data = ns.UI, ns.Theme, ns.Data
+local UI, Data = ns.UI, ns.Data
 
 ns.Mail = ns.Mail or {}
 local Mail = ns.Mail
@@ -41,25 +49,21 @@ local Mail = ns.Mail
 -- Settings for this file
 ---------------------------------------------------------------------------
 
-local W = 270                -- panel width
-local PAD = 14
-local EDGE_H, HEAD_H = 2, 40
-local ROW_H = 20
-local BTN_H = 30
-local GAP = 10
-local PENDING_LIMIT = 4      -- seconds before a take with no answer frees the buttons (T27)
+local PENDING_LIMIT = 4      -- seconds before an action with no answer frees the buttons (T27)
 local MAX_ATTACH = 16        -- fallback for ATTACHMENTS_MAX_RECEIVE (MailFrame.lua:7)
+local MINIS = 3              -- attachment icons kept per letter for the list
 local MIDDOT = " \194\183 "
 
--- Letter groups, in the panel's order. tip: the row's tooltip.
+-- Letter groups, in the Inbox's order. tip: the chip's tooltip.
 local GROUPS = {
     { key = "sale", label = "AH sales", tip = "Gold from auctions that sold, after the auction house cut." },
     { key = "bought", label = "Bought", tip = "Items you won or bought at the auction house." },
     { key = "expired", label = "Expired", tip = "Auctions that did not sell. Take them, then repost them from My auctions." },
     { key = "player", label = "From players", tip = "Letters other players sent you." },
-    { key = "other", label = "Other mail", tip = "Outbid refunds and other letters." },
-    { key = "skipped", label = "COD and GM (skipped)", tip = "Open these yourself in the mail window: COD letters ask you to pay, and GM letters must be read." },
+    { key = "other", label = "Other", tip = "Outbid refunds and other letters." },
+    { key = "skipped", label = "COD and GM", tip = "Collect next skips these: COD letters ask you to pay, and GM letters should be read. Open them here to take them." },
 }
+Mail.GROUPS = GROUPS
 
 ---------------------------------------------------------------------------
 -- State (this visit)
@@ -68,23 +72,22 @@ local GROUPS = {
 local S = {
     open = false,         -- the mailbox is open
     ready = false,        -- the inbox has loaded since MAIL_SHOW
-    pending = nil,        -- the take in flight: { kind, sig, itemID, tag, at, money }
+    pending = nil,        -- the action in flight: { kind, sig, itemID, tag, at, money, count }
     confirm = false,      -- the game asks to confirm a take from a stranger (T37)
     failedItems = {},     -- itemID -> true
     failedLetters = {},   -- letter signature -> true
     done = 0,             -- takes that went through this visit
-    hidden = false,       -- the player closed the panel this visit
     note = nil,           -- a short line about the last press
     noteKind = nil,       -- "warn" | nil
     summary = nil,        -- the last inbox read (see readInbox)
+    letters = nil,        -- the letter list of that read (Mail.Letters)
     ahSenders = {},       -- senders seen on AH invoices this session
     lastTake = nil,       -- probe: { kind, money, item, result, at }
     lastInvoice = nil,    -- probe: { type, bid, deposit, consignment, count, pct }
     tagN = 0,             -- Expect tags
 }
 
-local panel               -- the helper panel once built
-local pendingTimer        -- frees the buttons if a take never answers
+local pendingTimer        -- frees the buttons if an action never answers
 
 ---------------------------------------------------------------------------
 -- Small helpers
@@ -120,11 +123,33 @@ local function maxAttach()
     return tonumber(ATTACHMENTS_MAX_RECEIVE) or MAX_ATTACH
 end
 
+function Mail.MaxAttachments() return maxAttach() end
+
 local function commandPending()
     if C_Mail and C_Mail.IsCommandPending then
         return flag(C_Mail.IsCommandPending())
     end
     return false
+end
+
+-- A letter is on its way out (Mail/Send.lua): takes wait for it.
+local function sendPending()
+    return call(Mail.Send, "IsPending") and true or false
+end
+
+-- Letter i can be deleted (else only returned to its sender; MailFrame.lua:1049).
+local function canDelete(i)
+    if type(InboxItemCanDelete) ~= "function" then return false end
+    local ok, yes = pcall(InboxItemCanDelete, i)
+    return ok and flag(yes)
+end
+
+-- A texture from the game: a file ID or a path, else nil.
+local function texture(v)
+    if v == nil or ns.IsSecret(v) then return nil end
+    if type(v) == "number" then return v end
+    if type(v) == "string" and v ~= "" then return v end
+    return nil
 end
 
 local function freeBagSlots()
@@ -183,11 +208,13 @@ local function numLetters()
     return shown, math.max(shown, total)
 end
 
--- One letter's header -> table or nil.
+-- One letter's header -> table or nil (returns as MailFrame.lua:340).
+-- sig: sender, subject and the hour it expires, so a letter is found
+-- again after the inbox moves (Mail.Find).
 local function header(i)
     if type(GetInboxHeaderInfo) ~= "function" then return nil end
-    local ok, _, _, sender, subject, cash, cod, daysLeft, itemCount, wasRead, wasReturned, _, canReply, isGM =
-        pcall(GetInboxHeaderInfo, i)
+    local ok, packageIcon, stationeryIcon, sender, subject, cash, cod, daysLeft, itemCount, wasRead, wasReturned,
+        _, canReply, isGM, firstQty, firstLink = pcall(GetInboxHeaderInfo, i)
     if not ok then return nil end
     local h = {
         index = i,
@@ -201,26 +228,38 @@ local function header(i)
         wasRead = flag(wasRead),
         returned = flag(wasReturned),
         days = num(daysLeft),
+        firstQty = num(firstQty),
+        firstLink = str(firstLink),
     }
-    h.sig = tostring(h.sender) .. "|" .. tostring(h.subject)
+    -- The game shows the package icon, or the stationery for GM letters (MailFrame.lua:346-350).
+    local pkg, stat = texture(packageIcon), texture(stationeryIcon)
+    h.icon = (pkg and not h.isGM) and pkg or stat
+    h.sig = tostring(h.sender) .. "|" .. tostring(h.subject) .. "|" .. (h.days and math.floor(h.days * 24) or "?")
     return h
 end
 
--- Invoice of letter i: { type, item, bid, deposit, consignment, count } or nil.
+-- Invoice of letter i (MailFrame.lua:790): { type, item, player, bid,
+-- buyout, deposit, consignment, etaH, etaM, count, commerce } or nil.
 -- UNVERIFIED (T28): whether the invoice can be read before GetInboxText.
 local function invoice(i)
     if type(GetInboxInvoiceInfo) ~= "function" then return nil end
-    local ok, kind, itemName, _, bid, _, deposit, consignment, _, _, _, count = pcall(GetInboxInvoiceInfo, i)
+    local ok, kind, itemName, player, bid, buyout, deposit, consignment, _, etaH, etaM, count, commerce =
+        pcall(GetInboxInvoiceInfo, i)
     if not ok then return nil end
     kind = str(kind)
     if not kind then return nil end
     return {
         type = kind,
         item = str(itemName),
+        player = str(player),
         bid = num(bid),
+        buyout = num(buyout),
         deposit = num(deposit),
         consignment = num(consignment),
+        etaH = num(etaH),
+        etaM = num(etaM),
         count = num(count),
+        commerce = flag(commerce),
     }
 end
 
@@ -300,18 +339,45 @@ local function nextAttachment(i)
     return nil
 end
 
+-- Up to MINIS attachment icons of letter i: { { texture, count, quality } }.
+-- Stops once it has them, or once it has seen all `items`.
+local function minis(i, items)
+    local out = {}
+    if items <= 0 or type(HasInboxItem) ~= "function" or type(GetInboxItem) ~= "function" then return out end
+    local seen = 0
+    for j = 1, maxAttach() do
+        local okHas, has = pcall(HasInboxItem, i, j)
+        if okHas and flag(has) then
+            seen = seen + 1
+            local ok, _, _, tex, count, quality = pcall(GetInboxItem, i, j)
+            if ok then
+                out[#out + 1] = { texture = texture(tex), count = num(count), quality = num(quality) }
+            end
+            if #out >= MINIS or seen >= items then break end
+        end
+    end
+    return out
+end
+
 -- Reads every shown letter. -> summary
 -- { shown, total, money, items, takes, groups = { [key] = { n, money } } }
+-- Also the letter list for the Inbox page (S.letters, see Mail.Letters).
 local function readInbox()
     local shown, total = numLetters()
     local sum = { shown = shown, total = total, money = 0, items = 0, takes = 0, groups = {} }
+    local letters = {}
     for _, g in ipairs(GROUPS) do sum.groups[g.key] = { n = 0, money = 0 } end
     for i = 1, shown do
         local h = header(i)
         if h then
             sum.money = sum.money + h.money
             local kind = letterKind(h)
-            local g = sum.groups[groupOf(kind)]
+            h.kind = kind
+            h.group = groupOf(kind)
+            h.canDelete = canDelete(i)
+            h.minis = minis(i, h.items)
+            letters[#letters + 1] = h
+            local g = sum.groups[h.group]
             if kind == "gm" or kind == "cod" then
                 g.n = g.n + 1
                 g.money = g.money + h.money
@@ -326,6 +392,7 @@ local function readInbox()
         end
     end
     S.summary = sum
+    S.letters = letters
     return sum
 end
 
@@ -432,13 +499,24 @@ function Mail.IsOpen()
     return S.open
 end
 
+function Mail.IsReady()
+    return S.open and S.ready
+end
+
 ---------------------------------------------------------------------------
--- State for the panel and the probe
+-- State for the pages and the probe
 ---------------------------------------------------------------------------
 
 local function canPress()
-    return S.open and S.ready and not S.pending and not S.confirm and not commandPending()
+    return S.open and S.ready and not S.pending and not S.confirm and not commandPending() and not sendPending()
 end
+
+-- Any letter action may run now (Inbox page buttons).
+function Mail.CanAct()
+    return canPress() and true or false
+end
+
+local PENDING_TEXT = { delete = "Deleting...", ["return"] = "Returning..." }
 
 function Mail.NextState()
     local sum = S.summary or { shown = 0, total = 0, money = 0, items = 0 }
@@ -452,11 +530,16 @@ function Mail.NextState()
         return st
     end
     if S.confirm then
-        st.nextText = "Confirm in the game's window."
+        st.nextText = "Confirm in the game's dialog."
+        st.confirm = true
         return st
     end
     if S.pending then
-        st.nextText = "Taking..."
+        st.nextText = PENDING_TEXT[S.pending.kind] or "Taking..."
+        return st
+    end
+    if sendPending() then
+        st.nextText = "Sending your letter..."
         return st
     end
     local bagsFull = freeBagSlots() <= 0
@@ -470,7 +553,7 @@ function Mail.NextState()
     else
         st.nextText = "Nothing left to collect."
         if (sum.total or 0) > (sum.shown or 0) then
-            st.nextText = "More letters will show once you close and open the mailbox."
+            st.nextText = "More letters are loading."
         end
     end
     st.goldTarget = nextTarget(true)
@@ -481,7 +564,7 @@ end
 -- Taking (one call per press)
 ---------------------------------------------------------------------------
 
-local refresh   -- set below (the panel)
+local refresh   -- set below (status bar segment and MailChanged)
 
 local function clearPending()
     if S.pending then
@@ -556,23 +639,37 @@ local function setNote(text, kind)
     S.note, S.noteKind = text, kind
 end
 
-local function take(goldOnly)
-    if ns.dead then return ns.DeadNotice() end
+-- The checks every action makes first. Returns true when it may go on;
+-- otherwise it has said why (a note, or one chat line when closed).
+local function actPrelude()
+    if ns.dead then
+        ns.DeadNotice()
+        return false
+    end
     if not S.open then
-        return ns.Print("open a mailbox first.")
+        ns.Print("open a mailbox first.")
+        return false
     end
     if not S.ready then
         setNote("Your mail is still loading. Press again in a moment.")
-        return refresh()
+        refresh()
+        return false
     end
-    if S.pending or commandPending() then
-        setNote("Wait a moment: the last letter is still being taken.")
-        return refresh()
+    if S.pending or commandPending() or sendPending() then
+        setNote("Wait a moment: the last one is still on its way.")
+        refresh()
+        return false
     end
     if S.confirm then
-        setNote("Confirm in the game's window first.", "warn")
-        return refresh()
+        setNote("Confirm in the game's dialog first.", "warn")
+        refresh()
+        return false
     end
+    return true
+end
+
+local function take(goldOnly)
+    if not actPrelude() then return end
     setNote(nil)
     local bagsFull = freeBagSlots() <= 0
     local t = nextTarget(goldOnly or bagsFull)
@@ -596,14 +693,14 @@ local function take(goldOnly)
         local tag = "mail" .. S.tagN
         info.copper, info.ttl, info.tag = h.money, 5, tag
         call(ns.Ledger, "Expect", src, info)
-        startPending({ kind = "money", sig = h.sig, tag = tag, at = GetTime(), money = h.money })
+        startPending({ kind = "money", sig = h.sig, tag = tag, at = GetTime(), money = h.money, count = 1 })
         S.lastTake = { kind = "money", money = h.money, source = src, result = "sent", at = GetTime() }
         S.ownTake = true          -- our own take: the post-hook below skips it
         TakeInboxMoney(h.index)   -- restricted: the one take of this press
         S.ownTake = false
     else
         if type(TakeInboxItem) ~= "function" then return ns.Print("the game's mail calls are missing.") end
-        startPending({ kind = "item", sig = h.sig, itemID = t.itemID, at = GetTime() })
+        startPending({ kind = "item", sig = h.sig, itemID = t.itemID, at = GetTime(), count = 1 })
         S.lastTake = { kind = "item", item = t.name or tostring(t.itemID), result = "sent", at = GetTime() }
         TakeInboxItem(h.index, t.j)   -- restricted: the one take of this press
     end
@@ -614,162 +711,8 @@ function Mail.CollectNextClick() take(false) end
 function Mail.GoldNextClick() take(true) end
 
 ---------------------------------------------------------------------------
--- The panel
+-- Status bar segment and MailChanged
 ---------------------------------------------------------------------------
-
-local function T() return Theme.tokens end
-
-local function layout(f)
-    -- Wide enough for both button labels at any font size.
-    local need = math.max(f.esCollect:esMeasure(), f.esGold:esMeasure())
-    local width = math.max(W, PAD * 2 + need * 2 + 8)
-    if math.abs(f:GetWidth() - width) > 0.5 then f:SetWidth(width) end
-    local inner = width - PAD * 2
-    local y = EDGE_H + HEAD_H + 12
-    local function place(region, h, gapAfter)
-        region:ClearAllPoints()
-        region:SetPoint("TOPLEFT", f, "TOPLEFT", PAD, -y)
-        if region.SetWidth and not region.esKeepWidth then region:SetWidth(inner) end
-        y = y + h + (gapAfter or 0)
-    end
-    place(f.esWaitLabel, math.ceil(f.esWaitLabel:GetStringHeight() or 10), 4)
-    place(f.esWaiting, math.ceil(f.esWaiting:GetStringHeight() or 20), 2)
-    place(f.esCounts, math.ceil(f.esCounts:GetStringHeight() or 12), GAP + 4)
-    place(f.esGroupsLabel, math.ceil(f.esGroupsLabel:GetStringHeight() or 10), 4)
-    local any = false
-    for _, g in ipairs(GROUPS) do
-        local row = f.esRows[g.key]
-        if row:IsShown() then
-            place(row, ROW_H, 0)
-            any = true
-        end
-    end
-    if not any then
-        f.esNone:Show()
-        place(f.esNone, math.ceil(f.esNone:GetStringHeight() or 12), 0)
-    else
-        f.esNone:Hide()
-    end
-    y = y + GAP
-    if f.esProgress:IsShown() then place(f.esProgress, 16, GAP) end
-    local th = UI.FitTextHeight(f.esStatus, inner)
-    place(f.esStatus, math.max(th, 12), GAP + 2)
-    local bw = math.floor((inner - 8) / 2)
-    f.esCollect:ClearAllPoints()
-    f.esCollect:SetPoint("TOPLEFT", f, "TOPLEFT", PAD, -y)
-    f.esCollect:SetSize(bw, BTN_H)
-    f.esGold:ClearAllPoints()
-    f.esGold:SetPoint("TOPLEFT", f.esCollect, "TOPRIGHT", 8, 0)
-    f.esGold:SetSize(inner - bw - 8, BTN_H)
-    y = y + BTN_H + PAD
-    f:SetHeight(math.floor(y + 0.5))
-end
-
-local function anchorPanel(f)
-    f:ClearAllPoints()
-    local mf = _G.MailFrame
-    if type(mf) == "table" and type(mf.GetObjectType) == "function" then
-        f:SetPoint("TOPLEFT", mf, "TOPRIGHT", 6, 0)
-        local ok, strata = pcall(mf.GetFrameStrata, mf)
-        if ok and type(strata) == "string" then f:SetFrameStrata(strata) end
-    else
-        f:SetPoint("LEFT", UIParent, "LEFT", 400, 60)
-    end
-end
-
-local function paintPanel(f, t)
-    local scale = math.max(0.5, math.min(2, tonumber(t.scale) or 1))
-    if math.abs(f:GetScale() - scale) > 0.001 then f:SetScale(scale) end
-    UI.PaintBackdrop(f, "bg", t.bgAlpha, "border", nil)
-    if type(Theme.PaintEdge) == "function" then
-        Theme.PaintEdge(f.esEdge)
-    else
-        Theme.Gradient(f.esEdge, "RIGHT", t.accentA, t.accentB)
-    end
-    Theme.SetEmblem(f.esEmblem)
-    local r = UI.GetRadius(f)
-    local inset = 0
-    if r > 0 then inset = r - math.floor(math.sqrt(r - 1)) end
-    f.esEdge:ClearAllPoints()
-    f.esEdge:SetPoint("TOPLEFT", f, "TOPLEFT", inset, 0)
-    f.esEdge:SetPoint("TOPRIGHT", f, "TOPRIGHT", -inset, 0)
-    layout(f)
-end
-
-local KEY_TIP = "One letter per press. You can bind a key in the game's Key Bindings, under EmberSoul Coffers."
-
-local function build()
-    if panel then return panel end
-    local f = CreateFrame("Frame", nil, UIParent)
-    f:Hide()
-    f:SetWidth(W)
-    f:SetHeight(300)
-    f:SetToplevel(true)
-    f:SetClampedToScreen(true)
-    f:EnableMouse(true)
-    UI.Backdrop(f, "window")
-    panel = f
-    -- Fail-safe: the panel goes away with the rest of us.
-    ns.AddUndo("hide mailbox helper", function()
-        f:Hide()
-        if ns.Window and ns.Window.SetStatus then pcall(ns.Window.SetStatus, "mail", nil) end
-    end)
-
-    f.esEdge = f:CreateTexture(nil, "ARTWORK")
-    f.esEdge:SetHeight(EDGE_H)
-
-    local head = CreateFrame("Frame", nil, f)
-    head:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -EDGE_H)
-    head:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -EDGE_H)
-    head:SetHeight(HEAD_H)
-    local rule = UI.Divider(head, false, "line")
-    rule:SetPoint("BOTTOMLEFT")
-    rule:SetPoint("BOTTOMRIGHT")
-    f.esEmblem = head:CreateTexture(nil, "ARTWORK")
-    f.esEmblem:SetSize(20, 20)
-    f.esEmblem:SetPoint("LEFT", head, "LEFT", PAD - 1, 0)
-    local close = UI.IconButton(head, "close", "Hide the helper", function()
-        S.hidden = true
-        f:Hide()
-    end, { glyph = true, size = 26, desc = "Until you next open a mailbox. Turn it off for good in Settings." })
-    close:SetPoint("RIGHT", head, "RIGHT", -6, 0)
-    local title = UI.Text(head, "head", "text", { text = "Mailbox" })
-    title:SetPoint("LEFT", f.esEmblem, "RIGHT", 8, 0)
-    title:SetPoint("RIGHT", close, "LEFT", -6, 0)
-
-    f.esWaitLabel = UI.Label(f, "Gold waiting")
-    f.esWaiting = UI.Money(f, "big", "text", { money = { goldOnly = true } })
-    f.esCounts = UI.Text(f, "small", "textDim")
-    f.esGroupsLabel = UI.Label(f, "In your mail")
-
-    f.esRows = {}
-    for _, g in ipairs(GROUPS) do
-        local row = CreateFrame("Frame", nil, f)
-        row:SetHeight(ROW_H)
-        row:EnableMouse(true)
-        row.esValue = UI.Text(row, "small", "text", { justify = "RIGHT" })
-        row.esValue:SetPoint("RIGHT", row, "RIGHT", 0, 0)
-        row.esName = UI.Text(row, "small", g.key == "skipped" and "textDim" or "text2", { text = g.label })
-        row.esName:SetPoint("LEFT", row, "LEFT", 0, 0)
-        row.esName:SetPoint("RIGHT", row.esValue, "LEFT", -8, 0)
-        UI.AttachTooltip(row, g.label, g.tip)
-        row:Hide()
-        f.esRows[g.key] = row
-    end
-    f.esNone = UI.Text(f, "small", "textDim", { text = "Nothing to collect." })
-
-    f.esProgress = UI.ProgressBar(f, { height = 16 })
-    f.esStatus = UI.Text(f, "small", "text2", { wrap = true, justifyV = "TOP" })
-
-    f.esCollect = UI.Button(f, "Collect next", function() Mail.CollectNextClick() end,
-        { kind = "primary", height = BTN_H, width = 120, tooltip = "Collect next", tooltipBody =
-          "Takes the next letter's gold, else its next item. " .. KEY_TIP })
-    f.esGold = UI.Button(f, "Gold next", function() Mail.GoldNextClick() end,
-        { height = BTN_H, width = 120, tooltip = "Gold next", tooltipBody = "Takes the next gold only. " .. KEY_TIP })
-
-    Theme.Register(f, paintPanel)
-    return f
-end
 
 local function statusText(sum)
     local parts = { string.format("%d %s", sum.total, sum.total == 1 and "letter" or "letters") }
@@ -777,76 +720,297 @@ local function statusText(sum)
     return "Mailbox" .. MIDDOT .. table.concat(parts, MIDDOT)
 end
 
-refresh = function()
-    if S.open and S.ready and S.summary and ns.Window and ns.Window.SetStatus then
-        ns.Window.SetStatus("mail", statusText(S.summary), "highlight", 25)
-    end
-    local f = panel
-    if not f or not f:IsShown() then return end
-    local sum = S.summary or { shown = 0, total = 0, money = 0, items = 0, takes = 0, groups = {} }
-    f.esWaiting:SetMoney(sum.money or 0)
-    local counts = string.format("%d %s", sum.total or 0, (sum.total == 1) and "letter" or "letters")
-    if (sum.items or 0) > 0 then
-        counts = counts .. MIDDOT .. string.format("%d %s", sum.items, sum.items == 1 and "item" or "items")
-    end
-    f.esCounts:SetText(counts)
-    f.esNone:SetText(S.ready and "Nothing to collect." or "Reading your mail...")
-    for _, g in ipairs(GROUPS) do
-        local row = f.esRows[g.key]
-        local v = sum.groups and sum.groups[g.key]
-        local n = v and v.n or 0
-        if n > 0 then
-            local text = tostring(n)
-            if v.money > 0 and g.key ~= "skipped" then text = text .. MIDDOT .. money(v.money) end
-            row.esValue:SetText(text)
-            row:Show()
-        else
-            row:Hide()
-        end
-    end
-    -- Progress: takes done this visit out of done + still to take.
-    local left = sum.takes or 0
-    local all = S.done + left
-    if all > 0 and S.ready then
-        f.esProgress:Show()
-        f.esProgress:SetProgress(S.done / all)
-        f.esProgress:SetLabel(string.format("%d of %d taken", S.done, all))
+local function updateStatus()
+    local W = ns.Window
+    if not (W and W.SetStatus) then return end
+    if S.open and S.ready and S.summary then
+        W.SetStatus("mail", statusText(S.summary), "highlight", 25)
     else
-        f.esProgress:Hide()
+        W.SetStatus("mail", nil)
     end
-    local st = Mail.NextState()
-    local text = st.nextText or ""
-    local color = "text2"
-    if S.confirm then color = "warn" end
-    if S.note then
-        text = S.note .. "\n" .. text
-        if S.noteKind == "warn" then color = "warn" end
-    end
-    f.esStatus:SetText(text)
-    UI.SetTextStyle(f.esStatus, nil, color)
-    local ready = st.canPress
-    f.esCollect:SetEnabled(ready and st.target ~= nil)
-    f.esGold:SetEnabled(ready and st.goldTarget ~= nil)
-    layout(f)
 end
 
-local function showPanel(force)
-    if not S.open then return end
-    if not force and (S.hidden or Data.Get("mail.panel") == false) then return end
-    local f = build()
-    if force then S.hidden = false end
-    anchorPanel(f)
-    if not f:IsShown() then UI.FadeIn(f, { dy = T().slideDist }) end
-    refresh()
+refresh = function()
+    updateStatus()
+    ns.Fire("MailChanged", S.open)
 end
+
+---------------------------------------------------------------------------
+-- Letters for the Inbox page (read live while the mailbox is open; never
+-- saved)
+---------------------------------------------------------------------------
+
+-- The last inbox read: { shown, total, money, items, takes, groups }, or nil.
+function Mail.Summary()
+    return S.open and S.summary or nil
+end
+
+-- The letters of the last read, in inbox order: header tables (see header)
+-- plus kind, group, canDelete and minis = { { texture, count, quality } }.
+-- Shared tables: do not modify them.
+function Mail.Letters()
+    if not (S.open and S.ready) then return {} end
+    return S.letters or {}
+end
+
+-- Takes done this visit, and done plus still to take.
+function Mail.Progress()
+    local left = (S.summary and S.summary.takes) or 0
+    return S.done, S.done + left
+end
+
+-- The line about the last press: text, kind ("warn" or nil).
+function Mail.Note()
+    return S.note, S.noteKind
+end
+
+-- Something is on its way (a take, a return or delete, or the game's confirm).
+function Mail.Busy()
+    return (S.pending ~= nil) or S.confirm or commandPending()
+end
+
+-- Finds a letter again after the inbox moved. ref: a letter from
+-- Mail.Letters (or any { index, sig }). -> index, header; or nil.
+function Mail.Find(ref)
+    if not (S.open and type(ref) == "table" and ref.sig) then return nil end
+    local shown = numLetters()
+    local i = tonumber(ref.index)
+    if i and i >= 1 and i <= shown then
+        local h = header(i)
+        if h and h.sig == ref.sig then return i, h end
+    end
+    for k = 1, shown do
+        if k ~= i then
+            local h = header(k)
+            if h and h.sig == ref.sig then return k, h end
+        end
+    end
+    return nil
+end
+
+-- One letter in full. Reading its text marks it read, as opening it in the
+-- game's window does (T28). -> { index, h, kind, group, body, isTakeable,
+-- isInvoice, invoice, canDelete, attachments = { { j, name, itemID,
+-- texture, count, quality, canUse, isCurrency } } }, or nil.
+function Mail.Letter(ref)
+    local i, h = Mail.Find(ref)
+    if not i then return nil end
+    local out = { index = i, h = h, attachments = {} }
+    if type(GetInboxText) == "function" then
+        local ok, body, _, _, isTakeable, isInvoice = pcall(GetInboxText, i)
+        if ok then
+            out.body = str(body)
+            out.isTakeable = flag(isTakeable)
+            out.isInvoice = flag(isInvoice)
+        end
+    end
+    local kind, inv = letterKind(h)
+    if out.isInvoice and not inv then inv = invoice(i) end
+    out.kind, out.group, out.invoice = kind, groupOf(kind), inv
+    out.canDelete = canDelete(i)
+    if h.items > 0 and type(HasInboxItem) == "function" and type(GetInboxItem) == "function" then
+        for j = 1, maxAttach() do
+            local okHas, has = pcall(HasInboxItem, i, j)
+            if okHas and flag(has) then
+                local ok, name, itemID, tex, count, quality, canUse, isCurrency = pcall(GetInboxItem, i, j)
+                if ok then
+                    out.attachments[#out.attachments + 1] = {
+                        j = j, name = str(name), itemID = num(itemID), texture = texture(tex),
+                        count = num(count), quality = num(quality),
+                        canUse = (canUse == nil) or flag(canUse), isCurrency = flag(isCurrency),
+                    }
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- "Auction house cut: 5% (estimated)" (the Settings card).
+function Mail.CutText()
+    local pct = math.floor(tonumber(Data.Get("ahCutPct")) or 5)
+    local how = Data.Get("ahCutMeasured") == true and "measured" or "estimated"
+    return string.format("Auction house cut: %d%% (%s)", pct, how)
+end
+
+---------------------------------------------------------------------------
+-- Letter actions (Inbox page): one game call each, synchronously inside
+-- the player's click (a confirm menu's pick counts: UI.OpenPopover calls
+-- it from the row's own click).
+---------------------------------------------------------------------------
+
+local function newTag()
+    S.tagN = S.tagN + 1
+    return "mail" .. S.tagN
+end
+
+-- The letter's index now, or a note that it moved. -> i, h
+local function resolve(ref)
+    local i, h = Mail.Find(ref)
+    if not i then
+        setNote("That letter has moved or gone. Pick it again.", "warn")
+        refresh()
+    end
+    return i, h
+end
+
+-- A COD we can pay. Otherwise a note, and false.
+local function codOK(h)
+    if h.cod <= 0 then return true end
+    local have = num(GetMoney()) or 0
+    if h.cod > have then
+        setNote("You need " .. money(h.cod, { style = "letters", goldOnly = false }) .. " to pay this COD.", "warn")
+        refresh()
+        return false
+    end
+    return true
+end
+
+-- The COD payment goes out as mail to players. -> its tag, or nil.
+local function expectCOD(h)
+    if h.cod <= 0 then return nil end
+    local tag = newTag()
+    call(ns.Ledger, "Expect", "mailPlayer", { copper = h.cod, detail = h.sender, tag = tag, ttl = 5 })
+    return tag
+end
+
+local function missing()
+    ns.Print("the game's mail calls are missing.")
+    return false
+end
+
+-- The letter's gold (TakeInboxMoney).
+function Mail.TakeMoney(ref)
+    if not actPrelude() then return false end
+    local i, h = resolve(ref)
+    if not i or h.money <= 0 then return false end
+    if type(TakeInboxMoney) ~= "function" then return missing() end
+    setNote(nil)
+    local kind, inv = letterKind(h)
+    local src, info = ledgerFor({ h = h, kind = kind, inv = inv })
+    local tag = newTag()
+    info.copper, info.ttl, info.tag = h.money, 5, tag
+    call(ns.Ledger, "Expect", src, info)
+    startPending({ kind = "money", sig = h.sig, tag = tag, at = GetTime(), money = h.money, count = 1 })
+    S.lastTake = { kind = "money", money = h.money, source = src, result = "sent", at = GetTime() }
+    S.ownTake = true      -- our own take: the post-hook skips it
+    TakeInboxMoney(i)     -- restricted: the one call of this press
+    S.ownTake = false
+    refresh()
+    return true
+end
+
+-- One attachment (TakeInboxItem). On a COD letter this pays the COD: the
+-- Inbox page asks first.
+function Mail.TakeItem(ref, j)
+    if not actPrelude() then return false end
+    local i, h = resolve(ref)
+    j = tonumber(j)
+    if not i or not j then return false end
+    if type(TakeInboxItem) ~= "function" or type(HasInboxItem) ~= "function" then return missing() end
+    local okHas, has = pcall(HasInboxItem, i, j)
+    if not (okHas and flag(has)) then
+        setNote("That item is already taken.")
+        refresh()
+        return false
+    end
+    if not codOK(h) then return false end
+    setNote(nil)
+    local ok, name, itemID = pcall(GetInboxItem, i, j)
+    if not ok then name, itemID = nil, nil end
+    local tag = expectCOD(h)
+    startPending({ kind = "item", sig = h.sig, itemID = num(itemID), tag = tag, at = GetTime(), count = 1 })
+    S.lastTake = { kind = "item", item = str(name) or tostring(num(itemID)), result = "sent", at = GetTime() }
+    TakeInboxItem(i, j)   -- restricted: the one call of this press
+    refresh()
+    return true
+end
+
+-- The whole letter, gold and every item, in one call (AutoLootMailItem,
+-- MailFrame.lua:478). The game never auto-loots a COD letter (it does so
+-- only when cod <= 0, MailFrame.lua:475-480, and Open All skips COD,
+-- :1564-1567): there this takes the first attachment still in it with
+-- TakeInboxItem, which pays the COD the way the game's window does (the
+-- page asks first). The rest come free on the next presses.
+function Mail.TakeAll(ref)
+    if not actPrelude() then return false end
+    local i, h = resolve(ref)
+    if not i or (h.money <= 0 and h.items <= 0) then return false end
+    if h.cod > 0 and h.items > 0 then
+        if type(HasInboxItem) ~= "function" then return missing() end
+        for j = 1, maxAttach() do
+            local okHas, has = pcall(HasInboxItem, i, j)
+            if okHas and flag(has) then return Mail.TakeItem(ref, j) end
+        end
+        return false
+    end
+    if type(AutoLootMailItem) ~= "function" then return missing() end
+    if h.items > 0 and not codOK(h) then return false end
+    setNote(nil)
+    local tag
+    if h.money > 0 then
+        local kind, inv = letterKind(h)
+        local src, info = ledgerFor({ h = h, kind = kind, inv = inv })
+        tag = newTag()
+        info.copper, info.ttl, info.tag = h.money, 5, tag
+        call(ns.Ledger, "Expect", src, info)
+    end
+    local codTag = (h.items > 0) and expectCOD(h) or nil
+    if h.items > 0 and freeBagSlots() <= 0 then
+        setNote("Your bags are full: items that don't fit stay in the letter.", "warn")
+    end
+    startPending({ kind = "all", sig = h.sig, tag = tag or codTag, at = GetTime(), money = h.money,
+                   count = (h.money > 0 and 1 or 0) + h.items })
+    S.lastTake = { kind = "all", item = h.subject or "a letter", result = "sent", at = GetTime() }
+    S.ownTake = true      -- our own take: the post-hook skips it
+    AutoLootMailItem(i)   -- restricted: the one call of this press
+    S.ownTake = false
+    refresh()
+    return true
+end
+
+-- Return to sender or delete (the page confirms first). The game's rule
+-- picks which one a letter allows (InboxItemCanDelete, MailFrame.lua:1049).
+local function removeLetter(ref, kind)
+    if not actPrelude() then return false end
+    local i, h = resolve(ref)
+    if not i then return false end
+    local fn
+    if kind == "delete" then fn = DeleteInboxItem else fn = ReturnInboxItem end
+    if type(fn) ~= "function" then return missing() end
+    local deletable = canDelete(i)
+    if kind == "delete" and not deletable then
+        setNote("This letter can only be returned to its sender.", "warn")
+        refresh()
+        return false
+    elseif kind == "return" and deletable then
+        setNote("This letter can't be returned; delete it instead.", "warn")
+        refresh()
+        return false
+    end
+    setNote(nil)
+    startPending({ kind = kind, sig = h.sig, at = GetTime() })
+    fn(i)   -- restricted: the one call of this press
+    refresh()
+    return true
+end
+
+function Mail.Return(ref) return removeLetter(ref, "return") end
+function Mail.Delete(ref) return removeLetter(ref, "delete") end
 
 ---------------------------------------------------------------------------
 -- Opening
 ---------------------------------------------------------------------------
 
+-- Overview's Mailbox move and My auctions' "Collect from mailbox": the
+-- Inbox page (it lists the gold waiting per character away from a mailbox).
 function Mail.Open()
     if ns.dead then return ns.DeadNotice() end
-    if S.open then return showPanel(true) end
+    local W = ns.Window
+    if W and type(W.GetPage) == "function" and W.GetPage("inbox") then
+        ns.OpenPage("inbox")
+        return
+    end
     local copper, count = Mail.Waiting()
     if copper and count and count > 0 then
         ns.Print("visit a mailbox to collect: %d %s, %s waiting.", count, count == 1 and "letter" or "letters",
@@ -861,38 +1025,37 @@ end
 ---------------------------------------------------------------------------
 
 local function inboxChanged()
-    ns.Debounce("mail inbox", 0.3, function()
+    ns.Debounce("mail inbox", 0.15, function()
         if not S.open then return end
         readInbox()
         saveWaiting()
         refresh()
-        ns.Fire("MailChanged", true)
     end, "mail inbox read")
 end
 
--- A take answered (or the inbox moved): free the buttons.
+-- An action answered (or the inbox moved): free the buttons.
 local function answered(ok)
     if not S.pending or commandPending() then return end
-    if ok then
-        S.done = S.done + 1
-        S.pending.counted = true
+    local n = S.pending.count or 0
+    if ok and n > 0 then
+        S.done = S.done + n
+        S.pending.counted = n
     end
-    if S.lastTake then S.lastTake.result = ok and "ok" or "failed" end
+    if S.lastTake and n > 0 then S.lastTake.result = ok and "ok" or "failed" end
     clearPending()
     S.confirm = false
-    ns.Fire("MailChanged", S.open)
 end
 
 ns.On("MAIL_SHOW", function()
     S.open, S.ready = true, false
     clearPending()
+    S.lastSent = nil
     S.confirm = false
     S.failedItems, S.failedLetters = {}, {}
-    S.done, S.hidden = 0, false
+    S.done = 0
     setNote(nil)
-    S.summary = nil
-    showPanel(false)
-    ns.Fire("MailChanged", true)
+    S.summary, S.letters = nil, nil
+    refresh()
 end, "mail show")
 
 ns.On("MAIL_INBOX_UPDATE", function()
@@ -904,7 +1067,7 @@ ns.On("MAIL_INBOX_UPDATE", function()
         saveWaiting()
     end
     answered(true)
-    if panel and panel:IsShown() then refresh() end
+    refresh()
     inboxChanged()
 end, "mail inbox")
 
@@ -917,6 +1080,9 @@ end, "mail success")
 
 ns.On("MAIL_FAILED", function(_, itemID)
     if not S.open then return end
+    -- A letter being sent failed: Mail/Send.lua answers that one. Without
+    -- this, a send failing soon after a take was booked as a failed take.
+    if sendPending() then return end
     local p = S.pending
     if not p and S.lastSent and GetTime() - (S.lastSentAt or 0) <= 3 then p = S.lastSent end
     if p then
@@ -927,12 +1093,16 @@ ns.On("MAIL_FAILED", function(_, itemID)
             S.failedLetters[p.sig] = true
         end
         if p.tag then call(ns.Ledger, "Retime", p.tag, 0) end
-        if p.counted then S.done = math.max(0, S.done - 1) end
-        if S.lastTake then S.lastTake.result = "failed" end
+        if p.counted then S.done = math.max(0, S.done - p.counted) end
+        if S.lastTake and (p.count or 0) > 0 then S.lastTake.result = "failed" end
         if S.pending then clearPending() end
         S.lastSent = nil
         S.confirm = false
-        setNote("That one could not be taken; skipping it.", "warn")
+        if p.kind == "delete" or p.kind == "return" then
+            setNote("The game refused that; the letter stays.", "warn")
+        else
+            setNote("That one could not be taken; skipping it.", "warn")
+        end
     end
     refresh()
     inboxChanged()
@@ -944,9 +1114,8 @@ ns.On("MAIL_CLOSED", function()
     S.open, S.ready = false, false
     clearPending()
     S.confirm = false
-    if panel then panel:Hide() end
-    if ns.Window and ns.Window.SetStatus then ns.Window.SetStatus("mail", nil) end
-    ns.Fire("MailChanged", false)
+    S.letters = nil
+    refresh()
 end, "mail closed")
 
 -- Taking a stranger's gold may ask for a confirm in the game's own window
@@ -980,26 +1149,14 @@ end
 
 -- Bags changed (an item taken, room made): the next line may change.
 ns.On("BAG_UPDATE_DELAYED", function()
-    if S.open and panel and panel:IsShown() then
+    if S.open then
         ns.Debounce("mail bags", 0.2, refresh, "mail bags")
     end
 end, "mail bags")
 
-ns.Listen("SettingsChanged", function(path)
-    if path == "mail.panel" or path == "mail" then
-        if S.open then
-            if Data.Get("mail.panel") == false then
-                if panel then panel:Hide() end
-            else
-                S.hidden = false
-                showPanel(false)
-            end
-        end
-    end
-end, "mail settings")
-
+-- The status segment's coin dots follow the theme.
 ns.Listen("ThemeChanged", function()
-    if panel and panel:IsShown() then refresh() end
+    if S.open then updateStatus() end
 end, "mail theme")
 
 -- Gold taken any other way (the game's mail window, its "Open All", another
@@ -1033,92 +1190,12 @@ ns.Listen("PlayerReady", function()
 end, "mail key buttons")
 
 ---------------------------------------------------------------------------
--- Settings card "Mailbox" (the card shape of Rules.BuildSettingsCard)
----------------------------------------------------------------------------
-
-local SC_PAD_X, SC_PAD_Y, SC_TITLE_GAP, SC_ROW_GAP = 16, 14, 12, 8
-local settingsCards = setmetatable({}, { __mode = "k" })
-
-local function cutText()
-    local pct = math.floor(tonumber(Data.Get("ahCutPct")) or 5)
-    local how = Data.Get("ahCutMeasured") == true and "measured" or "estimated"
-    return string.format("Auction house cut: %d%% (%s)", pct, how)
-end
-
-local function syncCard(card)
-    card.esCheck:SetChecked(Data.Get("mail.panel") ~= false)
-    card.esCut:SetText(cutText())
-end
-
-function Mail.BuildSettingsCard(parent)
-    local card = UI.Panel(parent, { bg = "panel", border = "line" })
-    card.esHead = UI.Text(card, "head", "text", { text = "Mailbox" })
-    card.esHead:SetPoint("TOPLEFT", card, "TOPLEFT", SC_PAD_X, -SC_PAD_Y)
-    card.esRows = {}
-    card.esHeight = 1
-
-    local function addRow(height, gap)
-        local r = CreateFrame("Frame", nil, card)
-        r:SetHeight(height)
-        r.esH = height
-        r.esGap = gap or SC_ROW_GAP
-        card.esRows[#card.esRows + 1] = r
-        return r
-    end
-
-    local checkRow = addRow(22)
-    card.esCheck = UI.Check(checkRow, "Show the helper beside the mailbox", function(_, on)
-        Data.Set("mail.panel", on and true or false)
-    end, { tooltip = "Mailbox helper", tooltipBody = "Collect next and Gold next, one letter per press, next to the game's mail window." })
-    card.esCheck:SetPoint("LEFT", checkRow, "LEFT", 0, 0)
-    checkRow.esNeed = function() return card.esCheck:GetWidth() end
-
-    local cutRow = addRow(18)
-    card.esCut = UI.Text(cutRow, "small", "textDim")
-    card.esCut:SetPoint("LEFT", cutRow, "LEFT", 0, 0)
-    cutRow:EnableMouse(true)
-    UI.AttachTooltip(cutRow, "Auction house cut",
-        "Measured from your auction sale letters when you take them from the mail. Until then it is the usual 5%.")
-    cutRow.esNeed = function() return math.ceil(card.esCut:GetUnboundedStringWidth() or 200) end
-
-    function card:esLayout()
-        local headH = math.max(16, math.ceil(self.esHead:GetStringHeight() or 16))
-        local y = SC_PAD_Y + headH + SC_TITLE_GAP
-        local lastGap = 0
-        for _, r in ipairs(self.esRows) do
-            r:ClearAllPoints()
-            r:SetPoint("TOPLEFT", self, "TOPLEFT", SC_PAD_X, -y)
-            r:SetPoint("TOPRIGHT", self, "TOPRIGHT", -SC_PAD_X, -y)
-            y = y + r.esH + r.esGap
-            lastGap = r.esGap
-        end
-        self.esHeight = math.floor(y - lastGap + SC_PAD_Y + 0.5)
-        self:SetHeight(self.esHeight)
-        return self.esHeight
-    end
-    card:esLayout()
-
-    settingsCards[card] = true
-    syncCard(card)
-    return card
-end
-
-ns.Listen("SettingsChanged", function(path)
-    if path == "mail.panel" or path == "mail" or path == "ahCutPct" or path == "ahCutMeasured" then
-        for card in pairs(settingsCards) do syncCard(card) end
-    end
-end, "mail settings card")
-ns.Listen("DataReady", function()
-    for card in pairs(settingsCards) do syncCard(card) end
-end, "mail settings card ready")
-
----------------------------------------------------------------------------
 -- Probe (read-only): T27, T28, T31, T37
 ---------------------------------------------------------------------------
 
 ns.Probe.Register("mail", function(add)
-    add("mailbox open: %s, inbox read: %s, panel shown: %s", tostring(S.open), tostring(S.ready),
-        tostring(panel ~= nil and panel:IsShown()))
+    add("mailbox open: %s, inbox read: %s, letters listed: %d, letter being sent: %s", tostring(S.open),
+        tostring(S.ready), S.letters and #S.letters or 0, tostring(sendPending()))
     local shown, total = numLetters()
     add("GetInboxNumItems: %d shown, %d total (T31)", shown, total)
     local copper, count, at = Mail.Waiting()
@@ -1144,7 +1221,10 @@ ns.Probe.Register("mail", function(add)
     end
     add("AH cut setting: %s%%, measured: %s", tostring(Data.Get("ahCutPct")), tostring(Data.Get("ahCutMeasured")))
     add("subject patterns found: %d of 5 (T28)", #subjects())
-    add("TakeInboxMoney %s, TakeInboxItem %s, GetInboxInvoiceInfo %s, key buttons %s",
-        type(TakeInboxMoney), type(TakeInboxItem), type(GetInboxInvoiceInfo),
+    add("TakeInboxMoney %s, TakeInboxItem %s, AutoLootMailItem %s, ReturnInboxItem %s, DeleteInboxItem %s, InboxItemCanDelete %s (T41)",
+        type(TakeInboxMoney), type(TakeInboxItem), type(AutoLootMailItem), type(ReturnInboxItem),
+        type(DeleteInboxItem), type(InboxItemCanDelete))
+    add("GetInboxInvoiceInfo %s, key buttons %s", type(GetInboxInvoiceInfo),
         tostring(_G.EmberSoulCoffersCollectNextButton ~= nil))
+    add("COD letters: Pay and take uses TakeInboxItem on the first item, then free takes (UNVERIFIED: does the COD clear after it?)")
 end)

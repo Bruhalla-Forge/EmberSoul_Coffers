@@ -2481,7 +2481,9 @@ function UI.OpenPopover(anchor, items, onPick, opts)
         end, "popover anchor hide"))
     end
     p:esFill()
-    p.esCatcher:Show()
+    -- opts.noCatcher: no click-catcher behind the menu (a suggestion list
+    -- under an edit box, so clicks on the fields around it still land).
+    if opts.noCatcher then p.esCatcher:Hide() else p.esCatcher:Show() end
     p:Show()
 end
 

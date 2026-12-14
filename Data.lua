@@ -45,12 +45,16 @@ Data.EXPIRE_DAYS = 180   -- items unseen this long are dropped (unless kept)
 -- Chunk 3 (gold, mailbox, pages, advisor) adds:
 --   settings.tooltip.advice / vendor / disenchant / seen / deposit   new tooltip lines (Tooltip.lua)
 --   settings.advisor = { mode, pct, fixed }   sell-or-vendor margin: "pct" | "fixed" (copper)
---   settings.mail = { panel }                 the helper beside the mailbox (Gold/Mail.lua)
+--   settings.mail = { panel }                 the helper beside the mailbox: retired in 0.3.0
+--                                             (the Coffers mailbox); deleted once by tidyMail
 --   settings.overview / settings.ledger = { range }   chart range in days, 0 = All (pages)
 --   client.deposit = { [durIndex] = { rate, at } }    learned AH deposit rates (Tooltip.Deposit)
 --   chars[charKey].money, .moneyAt, .ledger, .mailWaiting   made on demand by Gold/Ledger.lua
 --                                             and Gold/Mail.lua, logged-in character only
 --   markets[mk].items[id].n                   times seen (Prices.Record), no default
+-- The Coffers mailbox (0.3.0) adds:
+--   settings.owners.mail = "coffers" | "blizzard"   who runs the mail window (Mail/Takeover.lua)
+--   settings.owners.mailChosen = true          once the player picked it (not in DEFAULTS)
 -- All additive again: SCHEMA stays 1, no migration. look.dir may now be
 -- "RIGHT" / "LEFT" / "DOWN" / "UP"; the old "HORIZONTAL" / "VERTICAL" stay
 -- valid (Theme reads them as RIGHT / DOWN), so saved looks are not rewritten.
@@ -76,9 +80,11 @@ Data.LOOK_DEFAULTS = LOOK_DEFAULTS
 local DEFAULTS = {
     setup = { done = false },   -- market = nil until Welcome picks it
     settings = {
-        owners = { ah = "coffers", prof = "coffers" },   -- "coffers" | "daylight" | "blizzard"
-        -- owners.ahChosen / owners.profChosen: true once the player picked that
-        -- owner themselves (Settings, Welcome's visible choice, the swap icon).
+        -- ah / prof: "coffers" | "daylight" | "blizzard"; mail: "coffers" | "blizzard".
+        owners = { ah = "coffers", prof = "coffers", mail = "coffers" },
+        -- owners.ahChosen / owners.profChosen / owners.mailChosen: true once the
+        -- player picked that owner themselves (Settings, Welcome's visible
+        -- choice, the swap icon, the Coffers button on the game's window).
         -- Not in DEFAULTS: fixOwners (below) reads nil as "never recorded".
         tooltip = { usual = true, lowest = true, perDay = true, usedIn = true, own = true, age = true,
                     advice = true, vendor = true, disenchant = true, seen = true, deposit = true },
@@ -86,7 +92,6 @@ local DEFAULTS = {
         -- `fixed` copper ("fixed") before it is suggested.
         advisor = { mode = "pct", pct = 20, fixed = 5000 },
         alerts = { undercut = true },
-        mail = { panel = true },          -- the helper beside the mailbox
         overview = { range = 14 },        -- gold-over-time chart: 7 | 14 | 30 | 0 (All)
         ledger = { range = 14 },          -- the Ledger page's range, same values
         ahCutPct = 5,
@@ -191,6 +196,22 @@ local function fixOwners(t)
     o.profChosen = false
 end
 
+-- One-time tidy (0.3.0): settings.mail.panel switched the helper panel
+-- beside the game's mailbox, which the Coffers mailbox replaced. The value
+-- has no successor (owners.mail is a new choice, defaulting to Coffers),
+-- so it is removed, and settings.mail with it once empty.
+local function tidyMail(t)
+    local s = type(t.settings) == "table" and t.settings or nil
+    local m = s and s.mail
+    if m == nil then return end
+    if type(m) ~= "table" then
+        s.mail = nil
+        return
+    end
+    m.panel = nil
+    if next(m) == nil then s.mail = nil end
+end
+
 ---------------------------------------------------------------------------
 -- Load
 ---------------------------------------------------------------------------
@@ -212,7 +233,10 @@ local function init()
         migrate(db)
     end
     Data.Fill(db, DEFAULTS)
-    if not Data.readOnly then fixOwners(db) end   -- after Fill: a fresh table gets profChosen = false too
+    if not Data.readOnly then
+        fixOwners(db)   -- after Fill: a fresh table gets profChosen = false too
+        tidyMail(db)
+    end
     for name, look in pairs(db.looks) do
         if type(look) == "table" then
             Data.Fill(look, LOOK_DEFAULTS)

@@ -589,6 +589,9 @@ Probe.Register("core", function(add)
     add("faction: %s, class: %s", tostring(faction), tostring(classFile))
     add("DaylightUI loaded: %s, DaylightUI_AuctionHouse loaded: %s",
         yesno(C_AddOns.IsAddOnLoaded("DaylightUI")), yesno(C_AddOns.IsAddOnLoaded("DaylightUI_AuctionHouse")))
+    add("mail addons loaded: Postal %s, Postalmax %s, TradeSkillMaster %s",
+        yesno(C_AddOns.IsAddOnLoaded("Postal")), yesno(C_AddOns.IsAddOnLoaded("Postalmax")),
+        yesno(C_AddOns.IsAddOnLoaded("TradeSkillMaster")))
     add("compartment frame: %s (T11)", yesno(AddonCompartmentFrame ~= nil))
     add("Settings API: %s, UISpecialFrames: %s", yesno(Settings and Settings.RegisterCanvasLayoutCategory),
         type(UISpecialFrames))

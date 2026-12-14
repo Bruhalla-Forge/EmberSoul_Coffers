@@ -4,7 +4,7 @@
 
 An all-in-one gold addon for **WoW: Forever** (client 1.60.1, Interface 16001). It puts the Auction House in one themed window, adds prices and advice to item tooltips, helps you sell with simple rules, shows what your professions can make at a profit, and keeps a ledger of every copper you earn and spend.
 
-**Status: 0.3.0, an early release.** Every part of the first version is in: setup, the theme and window, settings, prices, full scans, tooltips and the whole Auction House; professions and crafting (recipes across your characters, what to make, a craft queue with Craft next, our profession window and a shopping list); and now the gold side (an Overview home page, the gold ledger, a mailbox helper and Insights), a tooltip advisor, and an Appearance page with shareable looks.
+**Status: 0.3.0, an early release.** Every part of the first version is in: setup, the theme and window, settings, prices, full scans, tooltips and the whole Auction House; professions and crafting (recipes across your characters, what to make, a craft queue with Craft next, our profession window and a shopping list); and now the gold side (an Overview home page, the gold ledger, our own mailbox and Insights), a tooltip advisor, and an Appearance page with shareable looks.
 
 It runs on its own, and it can be restyled by a UI addon through its public theme API (see **Theme API for UI addons** below).
 
@@ -18,7 +18,7 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 ### One window
 - A movable window with a left navigation, a status bar, your gold, and the current market. It remembers its position and last page, closes with Escape, and fades in and out (motion can be turned down or off).
 - Open it with `/coffers`, the AddOns menu on the minimap, or a key binding. It opens on the **Overview**.
-- **Settings** has its own page in the window (the gear in the title bar, right-click on the AddOns-menu entry, or `/coffers settings`): who runs the Auction House and profession windows, reading unread professions when you open Crafting, selling rules, tooltip lines and the sell-or-vendor margin, alerts and the mailbox helper. Changes apply as you make them. The game's Options > AddOns list keeps a short entry with an **Open settings** button.
+- **Settings** has its own page in the window (the gear in the title bar, right-click on the AddOns-menu entry, or `/coffers settings`): who runs the Auction House and profession windows, reading unread professions when you open Crafting, selling rules, tooltip lines and the sell-or-vendor margin, who runs the mailbox, alerts. Changes apply as you make them. The game's Options > AddOns list keeps a short entry with an **Open settings** button.
 
 ### Overview
 - The home page. Four tiles: gold on hand, today's net, the last 30 days' net, and the gold you have on the market (your active auctions at buyout).
@@ -35,13 +35,15 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 - A **Balanced** check per character compares the ledger with your real gold. **Copy as text** gives you the entries to paste elsewhere.
 - Booking starts once setup is done. Daily totals are kept for good; the newest 1000 entries per character are kept in full.
 
-### Mailbox helper
-- A small panel beside the game's mailbox: the gold waiting, your letters by kind (auction sales, things you bought, expired auctions, from players, other mail) and how far you've got.
-- **Collect next** takes the next letter's gold, or else its next item. **Gold next** takes gold only. One take per press, from the buttons or their key bindings.
-- COD letters and letters from a GM are skipped, and so is anything that failed this visit. When your bags are full, items wait and gold is still taken. If the game asks you to confirm taking gold, confirm it in the game's window.
-- Gold waiting in the mail is remembered for each character and shown on the Overview. My auctions' Sold tab gets a **Collect from mailbox** button.
+### Mailbox
+- Open a mailbox and the window opens on its **Mailbox** pages instead of the game's mail window (Settings, or the swap icon on the Inbox page, gives it back to the game's window). In combat the game's window opens that time. With DaylightUI's Mailbox window on, or Postal, Postalmax or TradeSkillMaster loaded, the addon leaves the mailbox to them and says so once.
+- **Inbox**: the gold waiting, your letters and items, and how far you've got this visit; chips for each kind of letter (auction sales, bought, expired, from players, other, COD and GM). The letter list shows the sender, kind, gold or COD, attachments and how long is left.
+- Click a letter to read it: its text or the auction invoice (sale price, deposit, the Auction House cut, what you receive), its attachments with item tooltips (click one to take it), **Take gold**, **Take all**, **Reply**, and **Return** or **Delete**, which ask first. COD letters ask before they pay.
+- **Collect next** takes the next letter's gold, or else its next item. **Gold next** takes gold only. One take per press, from the buttons or their key bindings. COD and GM letters are skipped by them, and so is anything that failed this visit. When your bags are full, items wait and gold is still taken. If the game asks you to confirm taking gold, confirm it in the game's dialog.
+- **Send**: To (your characters first, then the game's name suggestions), subject, message, gold or cash on delivery, and up to 12 attachments (click a bag item in the list, drop one on a slot or the message, or right-click one in your bags). Postage shows before you send. After a letter goes out the form clears and keeps the name.
+- Closing the window closes the mailbox. When the game's mail window runs a visit, a small Coffers button on its title bar switches back.
+- Gold waiting in the mail is remembered for each character and shown on the Overview and, away from a mailbox, on the Inbox page. My auctions' Sold tab gets a **Collect from mailbox** button.
 - Auction sale letters tell the addon the real Auction House cut, so sell rules and profits use it. Settings shows whether the cut is measured or estimated.
-- Hide the panel until your next visit with its close button, or turn it off in Settings.
 
 ### Insights
 - Pick an item from a search, your recent items, everything your characters own, or your shopping list.
@@ -90,7 +92,7 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 - Active, sold and expired auctions, with undercut detection and a chat alert. New auctions show up as soon as you post them.
 - **Cancel next undercut** shows the cost first; a paid cancel needs a second press.
 - **Repost next expired** puts expired items from your bags back up at your last price, one per press.
-- **Collect from mailbox** on the Sold tab opens the mailbox helper, or tells you what is waiting when you're away from a mailbox.
+- **Collect from mailbox** on the Sold tab opens the Inbox page.
 
 ### Professions: Recipes
 - When you click into Crafting and one of this character's professions is new or out of date, Coffers reads it out of sight for a moment, so the recipe pages fill without you opening the profession, and says so on the page and in chat. One profession per click: press **Read my professions** for the next one. Out of combat with no other window open (beside the Auction House only when the screen has room for both). Turn it off in Settings.
@@ -149,11 +151,12 @@ It runs on its own, and it can be restyled by a UI addon through its public them
 | `/coffers ah` | Opens the Auction House pages |
 | `/coffers craft` | Opens the crafting pages (What to make and Recipes) |
 | `/coffers ledger` | Opens the gold ledger |
+| `/coffers mail` | Opens the Mailbox pages |
 | `/coffers look` | Opens the Appearance page |
 | `/coffers setup` | Opens the Welcome window again: colour scheme, who runs each window, and your market |
 | `/coffers settings` | Opens the settings |
 | `/coffers reset` | Puts the window back in the middle of the screen |
-| `/coffers probe [section]` | Prints test information to paste into a bug report. Sections: core, data, theme, inventory, prices, scan, window, tooltip, advisor, disenchant, ah, browse, shopping, rules, sell, auctions, ledger, mail, overview, insights, recipes, prof, craft, craftui, compact, look, welcome, options |
+| `/coffers probe [section]` | Prints test information to paste into a bug report. Sections: core, data, theme, inventory, prices, scan, window, tooltip, advisor, disenchant, ah, browse, shopping, rules, sell, auctions, ledger, mail, mailtake, inbox, mailsend, overview, insights, recipes, prof, craft, craftui, compact, look, welcome, options |
 | `/coffers probe fail` | Forces a test error, to check the addon turns itself off cleanly |
 
 Key bindings (Game Menu > Options > Keybindings > EmberSoul Coffers): Open or close the window, Post next, Cancel next undercut, Repost next expired, Craft next, Collect next letter, Collect next gold.
@@ -316,7 +319,10 @@ end
 | `Craft/RecipesPage.lua` | The Recipes page, the Crafting nav group and the Recipes of card |
 | `Craft/ProfessionWindow.lua` | The compact profession window |
 | `Gold/Ledger.lua` | The gold ledger: books every change in your gold to a source, and the totals, daily figures and entries the pages show |
-| `Gold/Mail.lua` | The mailbox helper: its panel, Collect next and Gold next (buttons and keys), mail waiting per character, the measured Auction House cut and the Mailbox settings card |
+| `Gold/Mail.lua` | The mailbox data: reading the inbox, letter kinds, every take, return and delete (one per press), Collect next and Gold next (buttons and keys), mail waiting per character and the measured Auction House cut |
+| `Mail/Takeover.lua` | Who runs the mailbox, parking the game's mail window, the Mailbox nav group, the swap menu and the Coffers button on the game's window |
+| `Mail/Inbox.lua` | The Inbox page: the letter list, the letter view and gold waiting per character away from a mailbox |
+| `Mail/Send.lua` | The Send page: name suggestions, gold or COD, attachments and postage |
 | `Gold/LedgerPage.lua` | The Ledger page and the Gold nav group |
 | `Gold/Insights.lua` | The Insights page |
 | `Overview.lua` | The Overview home page |
